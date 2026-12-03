@@ -1009,11 +1009,12 @@ function redditMsg(post, withImage) {
 }
 
 // Checks one watch. force = ignore interval. Returns a status line.
-async function runWatch(env, w, force) {
+async function runWatch(env, w, force, provided) {
   const now = Date.now();
   if (!force && w.last && now - w.last < (w.every || 3) * 3600e3 - 5 * 60e3) return null;
-  const res = await fetchReddit(w.sub);
+  const res = provided ? { posts: provided, via: "actions" } : await fetchReddit(w.sub);
   w.last = now;
+  if (provided) w.ingest = now;
   if (res.error) {
     const msg = `r/${w.sub}: could not read Reddit (${res.error})`;
     w.err = msg;
@@ -1049,13 +1050,16 @@ async function runWatch(env, w, force) {
   return `r/${w.sub}: ${res.posts.length} posts read (${res.via}), ${sent} sent`;
 }
 
-async function runReddit(env, force = false, only = null) {
+async function runReddit(env, force = false, only = null, provided = null) {
   const r = await getReddit(env);
   const out = [];
   for (const w of r.watches) {
     if (only && w.sub.toLowerCase() !== only.toLowerCase()) continue;
+    if (provided && !provided[w.sub.toLowerCase()]) continue;
     const prevErr = w.err;
-    const line = await runWatch(env, w, force);
+    // GitHub Actions feeds this watch (Reddit blocks Cloudflare): skip direct fetching while that is fresh
+    if (!provided && !force && w.ingest && Date.now() - w.ingest < 6 * 3600e3) continue;
+    const line = await runWatch(env, w, force || !!provided, provided ? provided[w.sub.toLowerCase()] : undefined);
     if (line) out.push(line);
     // tell the owner about a new failure (once, not every hour)
     if (!force && w.err && w.err !== prevErr) {
@@ -1510,6 +1514,21 @@ export default {
         allowed_updates: ["message", "callback_query"],
       });
       return new Response(JSON.stringify(r, null, 2), { headers: { "Content-Type": "application/json" } });
+    }
+
+    // GitHub Actions asks which subreddits to read, then sends back the posts it fetched
+    if (url.pathname === "/reddit-subs" && req.method === "GET") {
+      if (!secret || (url.searchParams.get("key") || "").trim() !== secret) return new Response("forbidden", { status: 403 });
+      const r = await getReddit(env);
+      return new Response(JSON.stringify(r.watches.map((w) => w.sub)), { headers: { "Content-Type": "application/json" } });
+    }
+    if (url.pathname === "/reddit-ingest" && req.method === "POST") {
+      if (!secret || (url.searchParams.get("key") || "").trim() !== secret) return new Response("forbidden", { status: 403 });
+      const body = await req.json();
+      const provided = {};
+      for (const [sub, posts] of Object.entries(body.subs || {})) provided[sub.toLowerCase()] = posts;
+      const out = await runReddit(env, false, null, provided);
+      return new Response(JSON.stringify(out));
     }
 
     if (req.method === "POST" && url.pathname === "/webhook") {
