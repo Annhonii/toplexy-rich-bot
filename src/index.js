@@ -932,7 +932,8 @@ async function fetchReddit(sub) {
   const tries = [
     ["json", `https://www.reddit.com/r/${sub}/new.json?limit=25&raw_json=1`],
     ["old-json", `https://old.reddit.com/r/${sub}/new.json?limit=25&raw_json=1`],
-    ["rss", `https://www.reddit.com/r/${sub}/new/.rss?limit=25`],
+    ["rss", `https://www.reddit.com/r/${sub}/new.rss?limit=25`],
+    ["rss2", `https://old.reddit.com/r/${sub}/new/.rss?limit=25`],
   ];
   for (const [via, url] of tries) {
     try {
@@ -942,7 +943,7 @@ async function fetchReddit(sub) {
         continue;
       }
       const body = await r.text();
-      if (via !== "rss") {
+      if (!via.startsWith("rss")) {
         const j = JSON.parse(body);
         const posts = (j.data?.children || []).map((c) => c.data).filter(Boolean).map((d) => ({
           id: d.name || "t3_" + d.id,
@@ -951,6 +952,8 @@ async function fetchReddit(sub) {
           author: d.author || "",
           flair: d.link_flair_text || "",
           nsfw: !!d.over_18,
+          body: d.selftext || "",
+          image: d.post_hint === "image" && /^https:\/\/(i\.redd\.it|preview\.redd\.it|i\.imgur\.com)\//i.test(d.url || "") ? d.url : "",
         }));
         return { posts, via };
       }
@@ -984,13 +987,24 @@ async function getReddit(env) {
 }
 const putReddit = (env, r) => env.STATE.put("reddit", JSON.stringify(r));
 
-function redditMsg(post) {
+// Text of the post is included so there is no need to open Reddit. Images only if the watch has media on.
+function redditMsg(post, withImage) {
   const meta = [post.author ? "u/" + post.author : "", post.flair].filter(Boolean).join(" • ");
+  const head = `<b>${esc(post.title)}</b>` + (meta ? `\n${esc(meta)}` : "");
+  const markup = { inline_keyboard: [[{ text: "Open on Reddit", url: post.url }]] };
+  const body = (post.body || "").trim();
+  if (withImage && post.image) {
+    const room = 1000 - head.length - 20;
+    const b = body.length > room ? body.slice(0, Math.max(room - 1, 0)) + "…" : body;
+    return { photo: post.image, caption: head + (b ? "\n\n" + esc(b) : ""), parse_mode: "HTML", reply_markup: markup };
+  }
+  const b = body.length > 3300 ? body.slice(0, 3300) + "…" : body;
+  const quoted = b ? (b.length > 500 ? `<blockquote expandable>${esc(b)}</blockquote>` : esc(b)) : "";
   return {
-    text: `<b>${esc(post.title)}</b>` + (meta ? `\n${esc(meta)}` : ""),
+    text: head + (quoted ? "\n\n" + quoted : ""),
     parse_mode: "HTML",
     link_preview_options: { is_disabled: true },
-    reply_markup: { inline_keyboard: [[{ text: "Open on Reddit", url: post.url }]] },
+    reply_markup: markup,
   };
 }
 
@@ -1019,11 +1033,10 @@ async function runWatch(env, w, force) {
   let sent = 0;
   let sendErr = null;
   for (const p of toSend) {
-    const r = await tg(env, "sendMessage", {
-      chat_id: w.chat_id,
-      ...(w.thread_id ? { message_thread_id: w.thread_id } : {}),
-      ...redditMsg(p),
-    });
+    const to = { chat_id: w.chat_id, ...(w.thread_id ? { message_thread_id: w.thread_id } : {}) };
+    const m = redditMsg(p, !!w.media);
+    let r = await tg(env, m.photo ? "sendPhoto" : "sendMessage", { ...to, ...m });
+    if (!r.ok && m.photo) r = await tg(env, "sendMessage", { ...to, ...redditMsg(p, false) }); // image rejected: send text only
     if (r.ok) sent++;
     else {
       sendErr = r.description || "send failed";
@@ -1058,7 +1071,7 @@ async function runReddit(env, force = false, only = null) {
 async function redditCommand(env, msg, cmdText) {
   const [cmd0, ...args] = cmdText.split(/\s+/);
   const cmd = cmd0.split("@")[0].toLowerCase();
-  if (!["/redditset", "/redditlist", "/redditdel", "/redditnow"].includes(cmd)) return false;
+  if (!["/redditset", "/redditlist", "/redditdel", "/redditnow", "/redditmedia"].includes(cmd)) return false;
   const chat = msg.chat.id;
   const thread = msg.message_thread_id;
   const reply = (text) =>
@@ -1077,16 +1090,29 @@ async function redditCommand(env, msg, cmdText) {
     r.watches.push({ sub, chat_id: chat, thread_id: thread || null, every, seen: [], init: false, skipNsfw: true });
     await putReddit(env, r);
     await reply(
-      `✅ Watching r/${sub} every ${every}h.\nPosts go to this ${thread ? "topic" : "chat"} (title + link only, NSFW skipped).\nTesting now…`
+      `✅ Watching r/${sub} every ${every}h.\nPosts go to this ${thread ? "topic" : "chat"} (title + post text + link, NSFW skipped, no images).\nTesting now…`
     );
     const out = await runReddit(env, true, sub);
     await reply(out.join("\n") || "Done.");
     return true;
   }
+  if (cmd === "/redditmedia") {
+    const sub = clean(args[0]).toLowerCase();
+    const w = r.watches.find((x) => x.sub.toLowerCase() === sub);
+    const on = (args[1] || "").toLowerCase();
+    if (!w || !["on", "off"].includes(on)) {
+      await reply("Usage: /redditmedia MandirGang on|off\n(on = image posts are sent as photos. Off by default: copyright risk.)");
+      return true;
+    }
+    w.media = on === "on";
+    await putReddit(env, r);
+    await reply(`Images for r/${w.sub}: ${on}.`);
+    return true;
+  }
   if (cmd === "/redditlist") {
     await reply(
       r.watches.length
-        ? r.watches.map((w) => `r/${w.sub} • every ${w.every}h • chat ${w.chat_id}${w.thread_id ? " topic " + w.thread_id : ""}${w.err ? "\n  ⚠️ " + w.err : ""}`).join("\n")
+        ? r.watches.map((w) => `r/${w.sub} • every ${w.every}h • chat ${w.chat_id}${w.thread_id ? " topic " + w.thread_id : ""}${w.media ? " • images on" : ""}${w.err ? "\n  ⚠️ " + w.err : ""}`).join("\n")
         : "No subreddit is being watched. Use /redditset in a topic."
     );
     return true;
