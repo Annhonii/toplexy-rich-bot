@@ -919,8 +919,196 @@ const isOwner = (env, id) =>
     .filter(Boolean)
     .includes(String(id));
 
+// ---------------------------------------------------------------- reddit watcher (link-only, cron)
+// Cron runs hourly; each watch has its own interval (hours). Only title + link are posted (no media re-upload).
+
+const RUA = { "User-Agent": "Mozilla/5.0 (compatible; toplexy-rich-bot/1.0)", Accept: "application/json, application/rss+xml, */*" };
+const decodeXml = (t) =>
+  String(t || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+
+// returns {posts:[{id,title,url,author,flair,nsfw}], via} or {error}
+async function fetchReddit(sub) {
+  const errs = [];
+  const tries = [
+    ["json", `https://www.reddit.com/r/${sub}/new.json?limit=25&raw_json=1`],
+    ["old-json", `https://old.reddit.com/r/${sub}/new.json?limit=25&raw_json=1`],
+    ["rss", `https://www.reddit.com/r/${sub}/new/.rss?limit=25`],
+  ];
+  for (const [via, url] of tries) {
+    try {
+      const r = await fetch(url, { headers: RUA });
+      if (!r.ok) {
+        errs.push(`${via}: HTTP ${r.status}`);
+        continue;
+      }
+      const body = await r.text();
+      if (via !== "rss") {
+        const j = JSON.parse(body);
+        const posts = (j.data?.children || []).map((c) => c.data).filter(Boolean).map((d) => ({
+          id: d.name || "t3_" + d.id,
+          title: d.title || "",
+          url: "https://www.reddit.com" + d.permalink,
+          author: d.author || "",
+          flair: d.link_flair_text || "",
+          nsfw: !!d.over_18,
+        }));
+        return { posts, via };
+      }
+      const posts = [...body.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => {
+        const e = m[1];
+        const g = (re) => (e.match(re) || [])[1] || "";
+        return {
+          id: decodeXml(g(/<id>([\s\S]*?)<\/id>/)),
+          title: decodeXml(g(/<title>([\s\S]*?)<\/title>/)),
+          url: decodeXml(g(/<link[^>]*href="([^"]+)"/)),
+          author: decodeXml(g(/<author>\s*<name>([\s\S]*?)<\/name>/)).replace(/^\/u\//, ""),
+          flair: "",
+          nsfw: false,
+        };
+      });
+      if (posts.length) return { posts, via };
+      errs.push("rss: no entries");
+    } catch (e) {
+      errs.push(`${via}: ${String(e).slice(0, 80)}`);
+    }
+  }
+  return { error: errs.join(" | ") };
+}
+
+async function getReddit(env) {
+  try {
+    const raw = await env.STATE.get("reddit");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return { watches: [] };
+}
+const putReddit = (env, r) => env.STATE.put("reddit", JSON.stringify(r));
+
+function redditMsg(post) {
+  const meta = [post.author ? "u/" + post.author : "", post.flair].filter(Boolean).join(" • ");
+  return {
+    text: `<b>${esc(post.title)}</b>` + (meta ? `\n${esc(meta)}` : ""),
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+    reply_markup: { inline_keyboard: [[{ text: "Open on Reddit", url: post.url }]] },
+  };
+}
+
+// Checks one watch. force = ignore interval. Returns a status line.
+async function runWatch(env, w, force) {
+  const now = Date.now();
+  if (!force && w.last && now - w.last < (w.every || 3) * 3600e3 - 5 * 60e3) return null;
+  const res = await fetchReddit(w.sub);
+  w.last = now;
+  if (res.error) {
+    const msg = `r/${w.sub}: could not read Reddit (${res.error})`;
+    w.err = msg;
+    return msg;
+  }
+  w.err = null;
+  const seen = new Set(w.seen || []);
+  const fresh = res.posts.filter((p) => !seen.has(p.id));
+  let toSend;
+  if (!w.init) {
+    // first run: remember everything, send only the newest one as a sample
+    w.init = true;
+    toSend = fresh.slice(0, 1);
+  } else {
+    toSend = fresh.filter((p) => !(w.skipNsfw !== false && p.nsfw)).slice(0, 10).reverse(); // oldest first
+  }
+  let sent = 0;
+  let sendErr = null;
+  for (const p of toSend) {
+    const r = await tg(env, "sendMessage", {
+      chat_id: w.chat_id,
+      ...(w.thread_id ? { message_thread_id: w.thread_id } : {}),
+      ...redditMsg(p),
+    });
+    if (r.ok) sent++;
+    else {
+      sendErr = r.description || "send failed";
+      break;
+    }
+  }
+  if (sendErr) return `r/${w.sub}: sending failed: ${sendErr}`; // seen not updated, will retry next time
+  for (const p of res.posts) seen.add(p.id);
+  w.seen = [...seen].slice(-150);
+  return `r/${w.sub}: ${res.posts.length} posts read (${res.via}), ${sent} sent`;
+}
+
+async function runReddit(env, force = false, only = null) {
+  const r = await getReddit(env);
+  const out = [];
+  for (const w of r.watches) {
+    if (only && w.sub.toLowerCase() !== only.toLowerCase()) continue;
+    const prevErr = w.err;
+    const line = await runWatch(env, w, force);
+    if (line) out.push(line);
+    // tell the owner about a new failure (once, not every hour)
+    if (!force && w.err && w.err !== prevErr) {
+      const owner = String(env.OWNER_ID || "").split(",")[0].trim();
+      if (owner) await tg(env, "sendMessage", { chat_id: owner, text: "⚠️ " + w.err });
+    }
+  }
+  await putReddit(env, r);
+  return out;
+}
+
+// Owner commands; works from any chat (run /redditset inside the topic). Returns true if handled.
+async function redditCommand(env, msg, cmdText) {
+  const [cmd0, ...args] = cmdText.split(/\s+/);
+  const cmd = cmd0.split("@")[0].toLowerCase();
+  if (!["/redditset", "/redditlist", "/redditdel", "/redditnow"].includes(cmd)) return false;
+  const chat = msg.chat.id;
+  const thread = msg.message_thread_id;
+  const reply = (text) =>
+    tg(env, "sendMessage", { chat_id: chat, text, ...(thread ? { message_thread_id: thread } : {}) });
+  const r = await getReddit(env);
+  const clean = (x) => String(x || "").replace(/^https?:\/\/(www\.)?reddit\.com\/r\//i, "").replace(/^\/?r\//i, "").replace(/[/?#].*$/, "");
+
+  if (cmd === "/redditset") {
+    const sub = clean(args[0]);
+    if (!/^\w{2,30}$/.test(sub)) {
+      await reply("Usage (send it INSIDE the topic where posts should go):\n/redditset MandirGang [hours]\nExample: /redditset MandirGang 3");
+      return true;
+    }
+    const every = Math.min(Math.max(Number(args[1]) || 3, 1), 48);
+    r.watches = r.watches.filter((w) => w.sub.toLowerCase() !== sub.toLowerCase());
+    r.watches.push({ sub, chat_id: chat, thread_id: thread || null, every, seen: [], init: false, skipNsfw: true });
+    await putReddit(env, r);
+    await reply(
+      `✅ Watching r/${sub} every ${every}h.\nPosts go to this ${thread ? "topic" : "chat"} (title + link only, NSFW skipped).\nTesting now…`
+    );
+    const out = await runReddit(env, true, sub);
+    await reply(out.join("\n") || "Done.");
+    return true;
+  }
+  if (cmd === "/redditlist") {
+    await reply(
+      r.watches.length
+        ? r.watches.map((w) => `r/${w.sub} • every ${w.every}h • chat ${w.chat_id}${w.thread_id ? " topic " + w.thread_id : ""}${w.err ? "\n  ⚠️ " + w.err : ""}`).join("\n")
+        : "No subreddit is being watched. Use /redditset in a topic."
+    );
+    return true;
+  }
+  if (cmd === "/redditdel") {
+    const sub = clean(args[0]).toLowerCase();
+    const n = r.watches.length;
+    r.watches = r.watches.filter((w) => w.sub.toLowerCase() !== sub);
+    await putReddit(env, r);
+    await reply(r.watches.length < n ? `Removed r/${sub}.` : "Usage: /redditdel MandirGang");
+    return true;
+  }
+  // /redditnow
+  const out = await runReddit(env, true);
+  await reply(out.join("\n") || "Nothing is being watched.");
+  return true;
+}
+
 async function onMessage(env, msg) {
   if (!isOwner(env, msg.from?.id)) return; // private bot
+  if (msg.text && msg.text.startsWith("/") && (await redditCommand(env, msg, msg.text.trim()))) return;
+  if (msg.chat.type !== "private") return; // builder works only in private chat
   const chat = msg.chat.id;
   const text = (msg.text || "").trim();
   const caption = (msg.caption || "").trim();
@@ -1279,6 +1467,9 @@ async function handle(env, update) {
 // ---------------------------------------------------------------- worker entry
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runReddit(env, false).catch((e) => console.log("reddit cron error", String(e))));
+  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const secret = (env.WEBHOOK_SECRET || "").trim(); // ignore stray spaces/newlines in the GitHub secret
