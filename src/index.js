@@ -3,7 +3,7 @@
 //
 // Env:
 //   BOT_TOKEN       (secret)  BotFather token
-//   OWNER_ID        (secret)  tumhara numeric Telegram user id
+//   OWNER_IDS        (secret)  tumhara numeric Telegram user id
 //   WEBHOOK_SECRET  (secret)  random string, sirf A-Z a-z 0-9 _ -
 //   CHANNEL         (var)     default target channel
 
