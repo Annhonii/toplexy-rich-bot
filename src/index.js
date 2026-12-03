@@ -247,20 +247,30 @@ async function handle(env, update) {
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    const secret = (env.WEBHOOK_SECRET || "").trim(); // GitHub secret me stray space/newline ho to ignore
 
     // Ek baar browser me kholo: https://<worker-url>/setup?key=<WEBHOOK_SECRET>
     if (req.method === "GET" && url.pathname === "/setup") {
-      if (url.searchParams.get("key") !== env.WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });
+      const key = (url.searchParams.get("key") || "").trim();
+      if (!secret || key !== secret) {
+        // TEMP DEBUG (baad me hata denge): sirf length aur case-check batata hai, secret nahi.
+        const hint = !secret
+          ? "Worker me WEBHOOK_SECRET set hi nahi hai"
+          : `key length ${key.length}, expected ${secret.length}, case-insensitive match: ${
+              key.toLowerCase() === secret.toLowerCase() ? "yes (capital/small galat)" : "no"
+            }`;
+        return new Response("forbidden - " + hint, { status: 403 });
+      }
       const r = await tg(env, "setWebhook", {
         url: url.origin + "/webhook",
-        secret_token: env.WEBHOOK_SECRET,
+        secret_token: secret,
         allowed_updates: ["message", "callback_query"],
       });
       return new Response(JSON.stringify(r, null, 2), { headers: { "Content-Type": "application/json" } });
     }
 
     if (req.method === "POST" && url.pathname === "/webhook") {
-      if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET)
+      if (!secret || req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret)
         return new Response("forbidden", { status: 403 });
       const update = await req.json();
       ctx.waitUntil(handle(env, update));
