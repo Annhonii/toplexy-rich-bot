@@ -919,8 +919,199 @@ const isOwner = (env, id) =>
     .filter(Boolean)
     .includes(String(id));
 
+// ---------------------------------------------------------------- YouTube watcher (link-only, cron)
+// Cron runs hourly; each watch has its own interval (hours). Only title + link are posted (YouTube makes the preview).
+
+const decodeXml = (t) =>
+  String(t || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+const YUA = { "User-Agent": "Mozilla/5.0 (compatible; toplexy-rich-bot/1.0)", "Accept-Language": "en" };
+
+// Accepts: UC... id, PL... playlist id, youtube.com/channel/UC..., /playlist?list=PL..., @handle or its URL.
+// Returns {feed, id, name?} or {error}
+async function resolveYt(input) {
+  let x = String(input || "").trim();
+  let m = x.match(/(UC[\w-]{22})/);
+  if (m) return { id: m[1], feed: `https://www.youtube.com/feeds/videos.xml?channel_id=${m[1]}` };
+  m = x.match(/[?&]list=([\w-]+)/) || x.match(/^(PL[\w-]{10,})$/);
+  if (m) return { id: m[1], feed: `https://www.youtube.com/feeds/videos.xml?playlist_id=${m[1]}` };
+  m = x.match(/@[\w.-]+/);
+  if (m) {
+    try {
+      const r = await fetch(`https://www.youtube.com/${m[0]}`, { headers: YUA });
+      const h = await r.text();
+      const c =
+        h.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[\w-]{22})"/) ||
+        h.match(/"channelId":"(UC[\w-]{22})"/) ||
+        h.match(/"externalId":"(UC[\w-]{22})"/);
+      if (c) return { id: c[1], feed: `https://www.youtube.com/feeds/videos.xml?channel_id=${c[1]}` };
+      return { error: `Could not find the channel ID for ${m[0]} (HTTP ${r.status}). Send the channel ID (UC...) instead.` };
+    } catch (e) {
+      return { error: String(e).slice(0, 100) };
+    }
+  }
+  return { error: "Send a channel link, @handle, channel ID (UC...) or playlist link." };
+}
+
+async function fetchYt(feed) {
+  try {
+    const r = await fetch(feed, { headers: YUA });
+    if (!r.ok) return { error: `HTTP ${r.status}` };
+    const body = await r.text();
+    const feedName = decodeXml((body.split("<entry>")[0].match(/<author>\s*<name>([\s\S]*?)<\/name>/) || [])[1]);
+    const posts = [...body.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map((m) => {
+      const e = m[1];
+      const g = (re) => decodeXml((e.match(re) || [])[1] || "");
+      const id = g(/<yt:videoId>([\s\S]*?)<\/yt:videoId>/);
+      const link = g(/<link[^>]*href="([^"]+)"/);
+      return {
+        id,
+        title: g(/<title>([\s\S]*?)<\/title>/),
+        url: link || `https://www.youtube.com/watch?v=${id}`,
+        author: g(/<author>\s*<name>([\s\S]*?)<\/name>/) || feedName,
+        short: /\/shorts\//.test(link),
+      };
+    }).filter((p) => p.id);
+    if (!posts.length) return { error: "feed has no videos" };
+    return { posts, name: feedName };
+  } catch (e) {
+    return { error: String(e).slice(0, 100) };
+  }
+}
+
+async function getYt(env) {
+  try {
+    const raw = await env.STATE.get("yt");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return { watches: [] };
+}
+const putYt = (env, y) => env.STATE.put("yt", JSON.stringify(y));
+
+function ytMsg(p) {
+  return {
+    text: `<b>${esc(p.title)}</b>\n📺 ${esc(p.author || "")}\n\n${p.url}`,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: [[{ text: "▶️ Watch on YouTube", url: p.url }]] },
+  };
+}
+
+async function runYtWatch(env, w, force) {
+  const now = Date.now();
+  if (!force && w.last && now - w.last < (w.every || 3) * 3600e3 - 5 * 60e3) return null;
+  const res = await fetchYt(w.feed);
+  w.last = now;
+  if (res.error) {
+    w.err = `${w.name || w.id}: could not read the feed (${res.error})`;
+    return w.err;
+  }
+  w.err = null;
+  if (res.name) w.name = res.name;
+  const seen = new Set(w.seen || []);
+  const fresh = res.posts.filter((p) => !seen.has(p.id) && !(w.noShorts && p.short));
+  let toSend;
+  if (!w.init) {
+    w.init = true;
+    toSend = fresh.slice(0, 1); // first run: only the newest one as a sample, the rest is marked as seen
+  } else toSend = fresh.slice(0, 10).reverse(); // oldest first
+  let sent = 0;
+  for (const p of toSend) {
+    const r = await tg(env, "sendMessage", {
+      chat_id: w.chat_id,
+      ...(w.thread_id ? { message_thread_id: w.thread_id } : {}),
+      ...ytMsg(p),
+    });
+    if (!r.ok) return `${w.name || w.id}: sending failed: ${r.description || "?"}`; // seen not updated, retried next time
+    sent++;
+  }
+  for (const p of res.posts) seen.add(p.id);
+  w.seen = [...seen].slice(-150);
+  return `${w.name || w.id}: ${res.posts.length} videos read, ${sent} sent`;
+}
+
+async function runYt(env, force = false, only = null) {
+  const y = await getYt(env);
+  const out = [];
+  for (const w of y.watches) {
+    if (only && w.id !== only) continue;
+    const prev = w.err;
+    const line = await runYtWatch(env, w, force);
+    if (line) out.push(line);
+    if (!force && w.err && w.err !== prev) {
+      const owner = String(env.OWNER_ID || "").split(",")[0].trim();
+      if (owner) await tg(env, "sendMessage", { chat_id: owner, text: "⚠️ " + w.err }); // once per new failure
+    }
+  }
+  await putYt(env, y);
+  return out;
+}
+
+// Owner commands, from any chat. Run /ytset INSIDE the topic where videos should go.
+async function ytCommand(env, msg, cmdText) {
+  const [cmd0, ...args] = cmdText.split(/\s+/);
+  const cmd = cmd0.split("@")[0].toLowerCase();
+  if (!["/ytset", "/ytlist", "/ytdel", "/ytnow", "/ytshorts"].includes(cmd)) return false;
+  const chat = msg.chat.id;
+  const thread = msg.message_thread_id;
+  const reply = (text) => tg(env, "sendMessage", { chat_id: chat, text, ...(thread ? { message_thread_id: thread } : {}) });
+  const y = await getYt(env);
+
+  if (cmd === "/ytset") {
+    const last = args[args.length - 1];
+    const hasHours = args.length > 1 && /^\d+$/.test(last);
+    const res = await resolveYt(hasHours ? args.slice(0, -1).join(" ") : args.join(" "));
+    if (res.error) {
+      await reply(`${res.error}\n\nUsage (send INSIDE the topic):\n/ytset <channel link | @handle | UC... id | playlist link> [hours]\nExample: /ytset @SomeChannel 3`);
+      return true;
+    }
+    const every = Math.min(Math.max(hasHours ? Number(last) : 3, 1), 48);
+    y.watches = y.watches.filter((w) => w.id !== res.id);
+    const w = { id: res.id, feed: res.feed, chat_id: chat, thread_id: thread || null, every, seen: [], init: false, noShorts: false };
+    y.watches.push(w);
+    await putYt(env, y);
+    await reply(`✅ Watching ${res.id} every ${every}h.\nNew videos go to this ${thread ? "topic" : "chat"} (title + link).\nTesting now…`);
+    const out = await runYt(env, true, res.id);
+    await reply(out.join("\n") || "Done.");
+    return true;
+  }
+  const find = (q) => {
+    const k = String(q || "").toLowerCase();
+    return y.watches.find((w) => w.id.toLowerCase() === k || (w.name || "").toLowerCase() === k);
+  };
+  if (cmd === "/ytlist") {
+    await reply(
+      y.watches.length
+        ? y.watches
+            .map((w) => `${w.name || "?"} (${w.id}) • every ${w.every}h • ${w.noShorts ? "no shorts" : "shorts ok"} • chat ${w.chat_id}${w.thread_id ? " topic " + w.thread_id : ""}${w.err ? "\n  ⚠️ " + w.err : ""}`)
+            .join("\n")
+        : "No YouTube channel is being watched. Use /ytset inside a topic."
+    );
+    return true;
+  }
+  if (cmd === "/ytdel") {
+    const w = find(args.join(" "));
+    if (!w) return void (await reply("Usage: /ytdel <channel name or ID>  (see /ytlist)")), true;
+    y.watches = y.watches.filter((x) => x !== w);
+    await putYt(env, y);
+    await reply(`Removed ${w.name || w.id}.`);
+    return true;
+  }
+  if (cmd === "/ytshorts") {
+    const on = (args[args.length - 1] || "").toLowerCase();
+    const w = find(args.slice(0, -1).join(" "));
+    if (!w || !["on", "off"].includes(on)) return void (await reply("Usage: /ytshorts <channel name or ID> on|off\n(off = Shorts are skipped)")), true;
+    w.noShorts = on === "off";
+    await putYt(env, y);
+    await reply(`Shorts for ${w.name || w.id}: ${on}.`);
+    return true;
+  }
+  const out = await runYt(env, true); // /ytnow
+  await reply(out.join("\n") || "Nothing is being watched.");
+  return true;
+}
+
 async function onMessage(env, msg) {
   if (!isOwner(env, msg.from?.id)) return; // private bot
+  if (msg.text && msg.text.startsWith("/") && (await ytCommand(env, msg, msg.text.trim()))) return;
   if (msg.chat.type !== "private") return; // builder works only in private chat
   const chat = msg.chat.id;
   const text = (msg.text || "").trim();
@@ -1280,6 +1471,9 @@ async function handle(env, update) {
 // ---------------------------------------------------------------- worker entry
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runYt(env, false).catch((e) => console.log("yt cron error", String(e))));
+  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const secret = (env.WEBHOOK_SECRET || "").trim(); // ignore stray spaces/newlines in the GitHub secret
