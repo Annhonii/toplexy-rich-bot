@@ -1,0 +1,14 @@
+name = "toplexy-rich-bot"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Abhi test channel. Asli channel ke liye "@toplexyupdates" kar do,
+# ya post me ek line likho:  to: @toplexyupdates
+CHANNEL = "@toplexytest"
+
+# KV namespace: Cloudflare dashboard -> Storage & Databases -> KV -> Create namespace
+# (naam kuch bhi, e.g. toplexy-state), phir uski ID yahan paste karo.
+[[kv_namespaces]]
+binding = "STATE"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
