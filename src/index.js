@@ -23,6 +23,7 @@ const DEFAULT_OPTS = {
   formula: { block: true },
   media: { kind: "slideshow" },
   raw: {},
+  doc: {},
   buttons: {},
   banner: {},
   target: {},
@@ -38,6 +39,7 @@ const PROMPT = {
   table: "📊 Send the table: one line = one row, separate columns with |.\nBy default the first row is the header.",
   formula: "➗ Send a LaTeX formula, for example:  x^2 + y^2 = z^2",
   media: "🎞 Send photos (several at once is fine) or image links (http...). Then tap ✅ Done.",
+  doc: "📎 Send the file (zip, apk, pdf... as a document, not as a photo) or a direct http(s) link to it.",
   raw: "🧩 Send rich HTML (for example <details><summary>..</summary>..</details>).",
   buttons:
     "🔘 How many buttons do you want? Send a number (1 to 20).\n(Or send them all at once: Name | https://link ; Name2 | https://link2, one line = one row)",
@@ -311,6 +313,9 @@ export function renderPending(p) {
       if (o.kind === "photo") return { html: imgs.join("\n"), media }; // separate single photos
       return { html: `<tg-${o.kind}>${imgs.join("")}</tg-${o.kind}>`, media };
     }
+    case "doc":
+      if (d.url) return { html: `<tg-document src="${escAttr(d.url)}"/>` };
+      return { html: `<tg-document src="tg://document?id=${d.id}"/>`, media: [{ id: d.id, media: { type: "document", media: d.fid } }] };
     case "raw":
       return { html: toHtml(d.html) };
     case "buttons":
@@ -381,6 +386,7 @@ const mainKb = (st) => [
   [btn("🔽 Expandable", "m:expand"), btn("📊 Table", "m:table")],
   [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
   [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
+  [btn("📎 Document/File", "m:doc")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
   [btn("🧱 Edit blocks", "b:list"), btn("📜 History", "h:list")],
   ...(st && st.editing ? [[btn("❌ Stop editing", "h:x")]] : []),
@@ -397,6 +403,7 @@ const containerKb = (st) => [
   [btn("➗ Formula", "m:formula"), btn("🖼 Photo", "m:photo")],
   [btn("🎞 Slideshow/Collage", "m:media"), btn("🔠 Heading", "m:heading")],
   [btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
+  [btn("📎 Document/File", "m:doc")],
   [btn(tick(st.container.open, "Open"), "c:open"), btn("⬅️ Back to main message", "c:close")],
   [btn("↩️ Undo", "u"), btn("🗑 Discard", "c:drop")],
 ];
@@ -640,7 +647,7 @@ async function onHistory(env, chat, st, parts) {
 
 // ---------------------------------------------------------------- edit existing blocks
 
-const REPLACEABLE = ["text", "quote", "list", "table", "formula", "heading", "raw"];
+const REPLACEABLE = ["doc", "text", "quote", "list", "table", "formula", "heading", "raw"];
 async function onBlocks(env, chat, st, parts) {
   const [, v, a] = parts;
   const i = Number(a);
@@ -961,7 +968,40 @@ async function onMessage(env, msg) {
     ));
   }
 
+  // document / zip file
+  if (msg.document) {
+    if (!(p && p.type === "doc" && p.step === "collect"))
+      return void (await render(env, chat, st, "To add a file, first tap 📎 Document/File in the menu, then send it."));
+    return void (await apply(
+      env,
+      chat,
+      st,
+      (s) => {
+        s.pending.data = { fid: msg.document.file_id, name: msg.document.file_name || "file", id: "d" + s.n++ };
+        s.pending.ready = true;
+        s.pending.step = "ready";
+      },
+      `📎 File received: ${msg.document.file_name || "file"}. Tap ✅ Add.`
+    ));
+  }
+
   if (!text) return;
+
+  // document by link
+  if (p && p.type === "doc" && p.step === "collect") {
+    if (!isUrl(text.split("\n")[0].trim())) return void (await render(env, chat, st, "Send the file itself, or a direct http(s) link."));
+    return void (await apply(
+      env,
+      chat,
+      st,
+      (s) => {
+        s.pending.data = { url: text.split("\n")[0].trim() };
+        s.pending.ready = true;
+        s.pending.step = "ready";
+      },
+      "📎 Link received. Tap ✅ Add."
+    ));
+  }
 
   // slideshow: collect image links
   if (p && p.type === "media" && p.step === "collect") {
