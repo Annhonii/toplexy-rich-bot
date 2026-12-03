@@ -1,10 +1,10 @@
 // Cloudflare Worker: step-by-step Rich Message builder bot (Telegram Bot API 10.x, sendRichMessage)
-// Webhook mode. State KV me rehta hai (binding: STATE).
+// Webhook mode. State is stored in KV (binding: STATE).
 //
 // Env:
 //   BOT_TOKEN       (secret)  BotFather token
-//   OWNER_IDS        (secret)  tumhara numeric Telegram user id
-//   WEBHOOK_SECRET  (secret)  random string, sirf A-Z a-z 0-9 _ -
+//   OWNER_ID        (secret)  numeric Telegram user id(s); separate several owners with commas (e.g. 111,222,333)
+//   WEBHOOK_SECRET  (secret)  random string, only A-Z a-z 0-9 _ -
 //   CHANNEL         (var)     default target channel
 
 // ---------------------------------------------------------------- constants
@@ -29,27 +29,27 @@ const DEFAULT_OPTS = {
 };
 
 const PROMPT = {
-  banner: "🖼 Banner photo bhejo (ya image ka link).",
-  text: "📝 Text bhejo. Naye paragraph ke liye blank line chhodo.",
-  heading: "🔠 Heading ka text bhejo.",
-  list: "📋 List ke items bhejo, ek line = ek item.\nCheckbox list me tick ke liye line ke start me [x] likho.",
-  quote: "💬 Quote ka text bhejo.",
-  expand: "🔽 Expandable ka TITLE bhejo. Uske baad andar text, photo, quote, list waghera jod sakoge.",
-  table: "📊 Table bhejo: ek line = ek row, columns ko | se alag karo.\nBy default pehli row header hogi.",
-  formula: "➗ LaTeX formula bhejo, jaise:  x^2 + y^2 = z^2",
-  media: "🎞 Photos bhejo (kai ek saath bhi chalega) ya image links (http...). Phir ✅ Done dabao.",
-  raw: "🧩 Rich HTML bhejo (jaise <details><summary>..</summary>..</details>).",
+  banner: "🖼 Send the banner photo (or an image link).",
+  text: "📝 Send the text. Leave a blank line for a new paragraph.",
+  heading: "🔠 Send the heading text.",
+  list: "📋 Send the list items, one line = one item.\nFor a checked item in a checkbox list, start the line with [x].",
+  quote: "💬 Send the quote text.",
+  expand: "🔽 Send the TITLE of the expandable. After that you can add text, photos, quotes, lists, etc. inside it.",
+  table: "📊 Send the table: one line = one row, separate columns with |.\nBy default the first row is the header.",
+  formula: "➗ Send a LaTeX formula, for example:  x^2 + y^2 = z^2",
+  media: "🎞 Send photos (several at once is fine) or image links (http...). Then tap ✅ Done.",
+  raw: "🧩 Send rich HTML (for example <details><summary>..</summary>..</details>).",
   buttons:
-    "🔘 Kitne buttons chahiye? Number bhejo (1 se 20).\n(Ya seedha ek saath: Naam | https://link ; Naam2 | https://link2, ek line = ek row)",
-  target: "🎯 Channel ka username bhejo, jaise @toplexyupdates",
-  photo: "🖼 Photo bhejo (ya image ka link), phir ✅ Done dabao.",
+    "🔘 How many buttons do you want? Send a number (1 to 20).\n(Or send them all at once: Name | https://link ; Name2 | https://link2, one line = one row)",
+  target: "🎯 Send the channel username, for example @toplexyupdates",
+  photo: "🖼 Send a photo (or an image link), then tap ✅ Done.",
 };
 
 const HELP =
   "Rich post builder.\n\n" +
-  "Neeche menu se ek-ek block jodte jao. Har step ke baad poore message ka preview aata hai. " +
-  "Jab ready ho, 🚀 Send dabao.\n\n" +
-  "/new - sab saaf, naya post\n/cancel - chal rahe step ko cancel\n/menu - menu dobara dikhao";
+  "Add blocks one by one from the menu below. After every step you get a preview of the whole message. " +
+  "When you are ready, tap 🚀 Send.\n\n" +
+  "/new - clear everything, start a new post\n/cancel - cancel the current step\n/menu - show the menu again";
 
 // ---------------------------------------------------------------- html helpers
 
@@ -62,7 +62,7 @@ const linesHtml = (t) =>
     .map((l) => esc(l.trim()))
     .join("<br/>");
 
-// Raw HTML mode: plain lines ko <p> me, block tags jaise ke taise.
+// Raw HTML mode: wrap plain lines in <p>, leave block tags as they are.
 const BLOCK_RE =
   /^<\/?(details|summary|hr|p|h[1-6]|ul|ol|li|table|tr|td|th|blockquote|aside|figure|img|tg-[a-z-]+)\b/i;
 export function toHtml(text) {
@@ -140,7 +140,7 @@ export function parseTable(text) {
       if (l.endsWith("|")) l = l.slice(0, -1);
       return l.split("|").map((c) => c.trim());
     });
-  return rows.filter((r) => !r.every((c) => /^:?-{2,}:?$/.test(c))); // markdown separator row hatao
+  return rows.filter((r) => !r.every((c) => /^:?-{2,}:?$/.test(c))); // remove the markdown separator row
 }
 
 export function renderTable(rows, o) {
@@ -172,7 +172,7 @@ export function parseButtons(text) {
   return rows;
 }
 
-// N buttons ke liye possible layouts (har row me max 4). Chhote N ke saare, bade N ke chune hue.
+// Possible layouts for N buttons (max 4 per row). All of them for small N, a selection for large N.
 export function layoutOptions(n) {
   const comps = [];
   const rec = (rem, cur) => {
@@ -189,7 +189,7 @@ export function layoutOptions(n) {
   }
   const set = new Map();
   const add = (a) => set.set(a.join(","), a);
-  add(Array(n).fill(1)); // ek row me ek button
+  add(Array(n).fill(1)); // one button per row
   for (const w of [2, 3, 4]) {
     const full = Math.floor(n / w);
     const rem = n % w;
@@ -221,7 +221,7 @@ export function layoutGrid(layouts) {
     .join("\n\n");
 }
 
-// layout [2,1] + buttons -> inline keyboard rows (sirf wo buttons jinka naam aur link dono aa chuka)
+// layout [2,1] + buttons -> inline keyboard rows (only buttons that already have both a name and a link)
 export function buildRows(layout, btns) {
   const rows = [];
   let k = 0;
@@ -265,21 +265,21 @@ function pendingNote(p) {
     case "bcount":
       return PROMPT.buttons;
     case "blayout":
-      return "Layout chuno (neeche ka number dabao):\n\n" + layoutGrid(d.layouts);
+      return "Choose a layout (tap the number below):\n\n" + layoutGrid(d.layouts);
     case "bname":
-      return `Button ${d.i + 1}/${d.n}: NAAM bhejo.`;
+      return `Button ${d.i + 1}/${d.n}: send the NAME.`;
     case "blink":
-      return `Button ${d.i + 1}/${d.n} (${d.btns[d.i].text}): LINK bhejo (https://...).`;
+      return `Button ${d.i + 1}/${d.n} (${d.btns[d.i].text}): send the LINK (https://...).`;
     default:
-      return "Saare buttons ready ✅ Preview dekho, phir ✅ Add dabao.";
+      return "All buttons are ready ✅ Check the preview, then tap ✅ Add.";
   }
 }
 
 const isUrl = (s) => /^https?:\/\/\S+$/i.test(s);
 
-// pending -> {html, media?, rows?} ya null
+// pending -> {html, media?, rows?} or null
 export function renderPending(p) {
-  // buttons: layout chunne ke baad har button ke saath preview badalta rehta hai
+  // buttons: once a layout is chosen, the preview keeps updating with every button
   if (p && p.type === "buttons" && p.data.layout) return { html: "", rows: buildRows(p.data.layout, p.data.btns || []) };
   if (!p || !p.ready) return null;
   const d = p.data;
@@ -308,7 +308,7 @@ export function renderPending(p) {
         media.push({ id: im.id, media: { type: "photo", media: im.fid } });
         return `<img src="tg://photo?id=${im.id}"/>`;
       });
-      if (o.kind === "photo") return { html: imgs.join("\n"), media }; // alag-alag single photos
+      if (o.kind === "photo") return { html: imgs.join("\n"), media }; // separate single photos
       return { html: `<tg-${o.kind}>${imgs.join("")}</tg-${o.kind}>`, media };
     }
     case "raw":
@@ -349,7 +349,7 @@ export function compose(st, withPending = true) {
       if (r.html) inner.push(r.html);
       if (r.media) media.push(...r.media);
     }
-    if (!inner.length) inner.push("<p>(khaali: andar ke blocks jodo)</p>");
+    if (!inner.length) inner.push("<p>(empty: add blocks inside)</p>");
     parts.push(detailsHtml(c, inner));
   } else if (r) {
     if (r.html) parts.push(r.html);
@@ -361,16 +361,15 @@ export function compose(st, withPending = true) {
 
 export function payload(st, withPending = true) {
   const c = compose(st, withPending);
-  // sirf buttons ka preview dikhane ke liye placeholder (final send me nahi jaata)
-  if (!c.html.trim() && withPending && c.rows.length) c.html = "<p>(buttons ka preview)</p>";
+  // placeholder only to show the buttons preview (not part of the final send)
+  if (!c.html.trim() && withPending && c.rows.length) c.html = "<p>(buttons preview)</p>";
   if (!c.html.trim()) return null;
   const rich = { html: c.html };
   if (c.media.length) rich.media = c.media;
   const p = { rich_message: rich };
   if (c.rows.length) p.reply_markup = { inline_keyboard: c.rows };
   return p;
-}
-
+      }
 // ---------------------------------------------------------------- keyboards
 
 const btn = (text, data) => ({ text, callback_data: data });
@@ -384,19 +383,19 @@ const mainKb = (st) => [
   [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
   ...(st && st.blocks.length && st.blocks[st.blocks.length - 1].c
-    ? [[btn("🔽 Last expandable me aur jodo", "c:reopen")]]
+    ? [[btn("🔽 Add more to the last expandable", "c:reopen")]]
     : []),
   [btn("↩️ Undo", "u"), btn("🗑 Clear", "clr"), btn("🚀 Send", "send")],
 ];
 
-// Expandable khula ho to ye menu aata hai: blocks andar jaate hain
+// This menu is shown while an expandable is open: blocks go inside it
 const containerKb = (st) => [
   [btn("📝 Text", "m:text"), btn("📋 List", "m:list")],
   [btn("💬 Quote", "m:quote"), btn("📊 Table", "m:table")],
   [btn("➗ Formula", "m:formula"), btn("🖼 Photo", "m:photo")],
   [btn("🎞 Slideshow/Collage", "m:media"), btn("🔠 Heading", "m:heading")],
   [btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
-  [btn(tick(st.container.open, "Khula (open)"), "c:open"), btn("⬅️ Main msg pe wapas", "c:close")],
+  [btn(tick(st.container.open, "Open"), "c:open"), btn("⬅️ Back to main message", "c:close")],
   [btn("↩️ Undo", "u"), btn("🗑 Discard", "c:drop")],
 ];
 
@@ -408,10 +407,10 @@ function pendingKb(p) {
       const nums = p.data.layouts.map((_, i) => btn(String(i + 1), "bl:" + i));
       const out = [];
       for (let i = 0; i < nums.length; i += 5) out.push(nums.slice(i, i + 5));
-      out.push([btn("↩️ Wapas", "bb"), cancel]);
+      out.push([btn("↩️ Back", "bb"), cancel]);
       return out;
     }
-    if (p.step === "bname" || p.step === "blink") return [[btn("↩️ Wapas", "bb"), cancel]];
+    if (p.step === "bname" || p.step === "blink") return [[btn("↩️ Back", "bb"), cancel]];
     return [[cancel]];
   }
   if (!p.ready) {
@@ -420,7 +419,7 @@ function pendingKb(p) {
     r.push(cancel);
     return [r];
   }
-  if (p.step === "link") return [[btn("↩️ Link skip", "o:l"), cancel]];
+  if (p.step === "link") return [[btn("↩️ Skip link", "o:l"), cancel]];
   const rows = [];
   if (p.type === "text") {
     for (let i = 0; i < FMT_ORDER.length; i += 3)
@@ -451,9 +450,9 @@ function pendingKb(p) {
     rows.push([lv(0), lv(1), lv(2), lv(3)]);
     rows.push([lv(4), lv(5), lv(6)]);
   } else if (p.type === "expand") {
-    rows.push([btn(tick(o.open, "Khula (open) dikhao"), "o:open")]);
+    rows.push([btn(tick(o.open, "Show expanded (open)"), "o:open")]);
   }
-  if (p.type === "buttons") rows.push([btn("↩️ Last button badlo", "bb")]);
+  if (p.type === "buttons") rows.push([btn("↩️ Redo last button", "bb")]);
   rows.push([btn("✅ Add", "ok"), cancel]);
   return rows;
 }
@@ -500,7 +499,7 @@ async function getState(env) {
 }
 const setState = (env, s) => env.STATE.put("state", JSON.stringify(s), { expirationTtl: 86400 });
 
-// slideshow ke photos alag keys me jaate hain, taaki album ke saath-saath aate updates ek doosre ko overwrite na karein
+// slideshow photos go into separate keys so that updates arriving together (albums) do not overwrite each other
 const mediaKey = (msgId, idx = 0) => `p:${String(msgId).padStart(12, "0")}-${idx}`;
 async function takeMedia(env) {
   const out = [];
@@ -523,11 +522,11 @@ function statusLine(env, st) {
   return (
     `Blocks: ${st.blocks.length} • Banner: ${st.banner ? "✅" : "—"} • Button rows: ${st.rows.length}\n` +
     `Target: ${st.target || channel(env)}` +
-    (st.container ? `\n🔽 Expandable "${st.container.title}": ${st.container.blocks.length} block andar` : "")
+    (st.container ? `\n🔽 Expandable "${st.container.title}": ${st.container.blocks.length} block(s) inside` : "")
   );
 }
 
-// Preview + menu bhejta hai. Telegram ne preview reject kiya to error text return karta hai (menu nahi bhejta).
+// Sends the preview + menu. If Telegram rejects the preview, returns the error text (and does not send the menu).
 async function render(env, chat, st, note) {
   for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
   st.ui = [];
@@ -540,18 +539,18 @@ async function render(env, chat, st, note) {
   }
 
   let kb;
-  if (st.confirm) kb = [[btn("✅ Haan, bhejo", "yes"), btn("↩️ Wapas", "back")]];
+  if (st.confirm) kb = [[btn("✅ Yes, send", "yes"), btn("↩️ Back", "back")]];
   else if (st.pending) kb = pendingKb(st.pending);
   else if (st.container) kb = containerKb(st);
   else kb = mainKb(st);
 
   const idle = st.container
-    ? "Expandable ke andar block jodo. Main message me wapas jaane ke liye ⬅️ Main msg pe wapas dabao."
+    ? "Add blocks inside the expandable. To go back to the main message, tap ⬅️ Back to main message."
     : pl
-      ? "Menu se agla block chuno."
+      ? "Choose the next block from the menu."
       : HELP;
-  const auto = st.pending ? pendingNote(st.pending) : null; // buttons flow ka agla sawal
-  const head = st.confirm ? `${st.target || channel(env)} me bhejun?` : note || auto || idle;
+  const auto = st.pending ? pendingNote(st.pending) : null; // next question of the buttons flow
+  const head = st.confirm ? `Send to ${st.target || channel(env)}?` : note || auto || idle;
   const m = await tg(env, "sendMessage", {
     chat_id: chat,
     text: `${head}\n\n${statusLine(env, st)}`,
@@ -562,14 +561,14 @@ async function render(env, chat, st, note) {
   return null;
 }
 
-// State badlo, preview bhejo; Telegram reject kare to badlav undo.
+// Change the state and send the preview; if Telegram rejects it, undo the change.
 async function apply(env, chat, st, mutate, note) {
   const snap = JSON.stringify(st);
   mutate(st);
   const err = await render(env, chat, st, note);
   if (err) {
     const back = JSON.parse(snap);
-    await render(env, chat, back, `❌ Telegram ne preview reject kiya:\n${err}\n\n(Badlav undo kar diya.)`);
+    await render(env, chat, back, `❌ Telegram rejected the preview:\n${err}\n\n(Change undone.)`);
   }
 }
 
@@ -587,21 +586,21 @@ function startPending(st, type) {
   st.confirm = false;
 }
 
-// user ka text current step me consume karo. Error text return karta hai (ya null).
+// Consume the user's text in the current step. Returns an error text (or null).
 function consumeText(st, text) {
   const p = st.pending;
   const d = p.data;
 
   if (p.step === "link") {
-    if (!/^(https?:\/\/|tg:\/\/|mailto:)\S+$/i.test(text)) return "Link galat hai. https://... wala link bhejo.";
+    if (!/^(https?:\/\/|tg:\/\/|mailto:)\S+$/i.test(text)) return "Invalid link. Send a link starting with https://...";
     p.opts.link = text;
     p.step = "ready";
     return null;
   }
   if (p.type === "expand") {
     const title = text.split("\n")[0].trim();
-    if (!title) return "Title khaali hai.";
-    st.container = { title, open: false, blocks: [] }; // ab blocks andar jaayenge
+    if (!title) return "Title is empty.";
+    st.container = { title, open: false, blocks: [] }; // blocks will now go inside
     st.pending = null;
     return null;
   }
@@ -616,14 +615,14 @@ function consumeText(st, text) {
       break;
     case "list": {
       const items = parseItems(text);
-      if (!items.length) return "Koi item nahi mila. Ek line me ek item likho.";
+      if (!items.length) return "No items found. Write one item per line.";
       d.items = items;
       break;
     }
     case "table": {
       const rows = parseTable(text);
-      if (!rows.length) return "Table khaali hai.";
-      if (Math.max(...rows.map((r) => r.length)) > 20) return "Table me max 20 columns allowed hain.";
+      if (!rows.length) return "Table is empty.";
+      if (Math.max(...rows.map((r) => r.length)) > 20) return "A table can have at most 20 columns.";
       d.rows = rows;
       break;
     }
@@ -636,9 +635,9 @@ function consumeText(st, text) {
     case "buttons": {
       if (p.step === "bcount") {
         if (text.includes("|")) {
-          // quick format: Naam | link ; Naam2 | link2 (ek line = ek row)
+          // quick format: Name | link ; Name2 | link2 (one line = one row)
           const rows = parseButtons(text);
-          if (!rows.length) return "Format galat hai. Aise likho:\nNaam | https://link ; Naam2 | https://link2";
+          if (!rows.length) return "Invalid format. Write it like this:\nName | https://link ; Name2 | https://link2";
           d.layout = rows.map((r) => r.length);
           d.layouts = [d.layout];
           d.btns = rows.flat();
@@ -650,7 +649,7 @@ function consumeText(st, text) {
         }
         const n = parseInt(text, 10);
         if (!/^\d+$/.test(text) || n < 1 || n > 20)
-          return "1 se 20 ke beech ek number bhejo (ya seedha: Naam | https://link ; Naam2 | https://link2).";
+          return "Send a number between 1 and 20 (or directly: Name | https://link ; Name2 | https://link2).";
         d.n = n;
         d.layouts = layoutOptions(n);
         d.btns = [];
@@ -661,16 +660,16 @@ function consumeText(st, text) {
         } else p.step = "blayout";
         return null;
       }
-      if (p.step === "blayout") return "Layout chunne ke liye neeche ke number wale buttons dabao.";
+      if (p.step === "blayout") return "Tap one of the numbered buttons below to choose a layout.";
       if (p.step === "bname") {
         const name = text.split("\n")[0].trim();
-        if (!name || name.length > 64) return "Naam 1 se 64 characters ka hona chahiye.";
+        if (!name || name.length > 64) return "The name must be 1 to 64 characters long.";
         d.btns[d.i] = { text: name };
         p.step = "blink";
         return null;
       }
       if (p.step === "blink") {
-        if (!/^(https?:\/\/|tg:\/\/)\S+$/i.test(text)) return "Link galat hai. https://... wala link bhejo.";
+        if (!/^(https?:\/\/|tg:\/\/)\S+$/i.test(text)) return "Invalid link. Send a link starting with https://...";
         d.btns[d.i].url = text;
         d.i++;
         if (d.i >= d.n) {
@@ -682,17 +681,17 @@ function consumeText(st, text) {
       return null;
     }
     case "target":
-      if (!/^@[A-Za-z0-9_]{4,}$/.test(text) && !/^-?\d{5,}$/.test(text)) return "Aise bhejo: @channelusername";
+      if (!/^@[A-Za-z0-9_]{4,}$/.test(text) && !/^-?\d{5,}$/.test(text)) return "Send it like this: @channelusername";
       st.target = text;
       st.pending = null;
       return null;
     case "banner":
-      if (!isUrl(text)) return "Photo bhejo ya https://... image link.";
+      if (!isUrl(text)) return "Send a photo or an https://... image link.";
       st.banner = { url: text };
       st.pending = null;
       return null;
     default:
-      return "Ye step text nahi leta.";
+      return "This step does not accept text.";
   }
   p.ready = true;
   p.step = "ready";
@@ -719,12 +718,19 @@ function toggleOpt(st, key, val) {
   o[key] = !o[key];
 }
 
-const LINK_PROMPT = "🔗 Link bhejo (https://...). Ye poore text pe lagega.";
-
+const LINK_PROMPT = "🔗 Send the link (https://...). It will be applied to the whole text.";
 // ---------------------------------------------------------------- handlers
 
+// OWNER_ID can hold one id or several ids separated by commas (e.g. "111,222,333")
+const isOwner = (env, id) =>
+  String(env.OWNER_ID || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .includes(String(id));
+
 async function onMessage(env, msg) {
-  if (String(msg.from?.id) !== String(env.OWNER_ID)) return; // private bot
+  if (!isOwner(env, msg.from?.id)) return; // private bot
   const chat = msg.chat.id;
   const text = (msg.text || "").trim();
   const caption = (msg.caption || "").trim();
@@ -738,13 +744,13 @@ async function onMessage(env, msg) {
       await dropMedia(env);
       const f = freshState(st.target);
       f.ui = st.ui;
-      return void (await render(env, chat, f, "Naya post shuru. Menu se block chuno."));
+      return void (await render(env, chat, f, "New post started. Choose a block from the menu."));
     }
     if (cmd === "/cancel") {
       await dropMedia(env);
       st.pending = null;
       st.confirm = false;
-      return void (await render(env, chat, st, "Step cancel."));
+      return void (await render(env, chat, st, "Step cancelled."));
     }
     return void (await render(env, chat, st, cmd === "/start" ? HELP : undefined));
   }
@@ -754,11 +760,11 @@ async function onMessage(env, msg) {
     const fid = msg.photo[msg.photo.length - 1].file_id;
     if (p && p.type === "media" && p.step === "collect") {
       await env.STATE.put(mediaKey(msg.message_id), JSON.stringify({ fid }), { expirationTtl: 3600 });
-      return; // preview "Done" pe aayega
+      return; // the preview will appear when "Done" is tapped
     }
     if (st.container)
-      return void (await render(env, chat, st, "Expandable ke andar photo jodne ke liye pehle 🖼 Photo ya 🎞 Slideshow dabao."));
-    // koi bhi aur jagah photo = banner; caption ho to wo text block ban jaata hai
+      return void (await render(env, chat, st, "To add a photo inside the expandable, first tap 🖼 Photo or 🎞 Slideshow."));
+    // a photo anywhere else = banner; if it has a caption, the caption becomes a text block
     return void (await apply(
       env,
       chat,
@@ -768,24 +774,24 @@ async function onMessage(env, msg) {
         if (s.pending && s.pending.type === "banner") s.pending = null;
         if (caption) s.blocks.push({ t: "text", html: renderText(caption) });
       },
-      caption ? "Banner set, caption text block ban gaya." : "Banner set ✅"
+      caption ? "Banner set, the caption became a text block." : "Banner set ✅"
     ));
   }
 
   if (!text) return;
 
-  // slideshow: image links collect
+  // slideshow: collect image links
   if (p && p.type === "media" && p.step === "collect") {
     const urls = text.split("\n").map((l) => l.trim()).filter(isUrl);
-    if (!urls.length) return void (await render(env, chat, st, "Photos ya http... image links bhejo, phir ✅ Done."));
+    if (!urls.length) return void (await render(env, chat, st, "Send photos or http... image links, then tap ✅ Done."));
     let i = 0;
     for (const url of urls) await env.STATE.put(mediaKey(msg.message_id, i++), JSON.stringify({ url }), { expirationTtl: 3600 });
     return;
   }
 
-  if (!p) return void (await render(env, chat, st, "Pehle menu se koi option chuno."));
+  if (!p) return void (await render(env, chat, st, "First choose an option from the menu."));
 
-  // text consume (error aaye to state na badlo)
+  // consume the text (if there is an error, do not change the state)
   let consumeErr = null;
   await apply(
     env,
@@ -803,7 +809,7 @@ async function onMessage(env, msg) {
 }
 
 async function onCallback(env, cb) {
-  if (String(cb.from?.id) !== String(env.OWNER_ID)) return;
+  if (!isOwner(env, cb.from?.id)) return;
   const chat = cb.message.chat.id;
   await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
@@ -811,14 +817,14 @@ async function onCallback(env, cb) {
 
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
-      return void (await render(env, chat, st, "Expandable ke andar ye option nahi hota. Pehle ⬅️ Main msg pe wapas dabao."));
+      return void (await render(env, chat, st, "This option is not available inside an expandable. First tap ⬅️ Back to main message."));
     if (v === "divider") {
       return void (await apply(
         env,
         chat,
         st,
         (s) => (s.container ? s.container.blocks : s.blocks).push({ t: "divider", html: "<hr/>" }),
-        "Divider jud gaya ✅"
+        "Divider added ✅"
       ));
     }
     return void (await apply(env, chat, st, (s) => startPending(s, v), PROMPT[v]));
@@ -827,9 +833,9 @@ async function onCallback(env, cb) {
   if (k === "bl") {
     const bp = st.pending;
     if (!bp || bp.type !== "buttons" || bp.step !== "blayout")
-      return void (await render(env, chat, st, "Ye step ab active nahi hai."));
+      return void (await render(env, chat, st, "This step is no longer active."));
     const layout = bp.data.layouts[Number(v)];
-    if (!layout) return void (await render(env, chat, st, "Galat layout."));
+    if (!layout) return void (await render(env, chat, st, "Invalid layout."));
     return void (
       await apply(env, chat, st, (s) => {
         s.pending.data.layout = layout;
@@ -839,7 +845,7 @@ async function onCallback(env, cb) {
   }
 
   if (k === "bb") {
-    if (!st.pending || st.pending.type !== "buttons") return void (await render(env, chat, st, "Ye step ab active nahi hai."));
+    if (!st.pending || st.pending.type !== "buttons") return void (await render(env, chat, st, "This step is no longer active."));
     return void (await apply(env, chat, st, (s) => buttonsBack(s.pending)));
   }
 
@@ -850,15 +856,15 @@ async function onCallback(env, cb) {
       chat,
       st,
       (s) => toggleOpt(s, v, w),
-      st.pending && st.pending.step !== "link" && v === "l" && !st.pending.opts.link ? LINK_PROMPT : wasLink ? "Link skip." : "Preview update ✅"
+      st.pending && st.pending.step !== "link" && v === "l" && !st.pending.opts.link ? LINK_PROMPT : wasLink ? "Link skipped." : "Preview updated ✅"
     ));
   }
 
   if (k === "done") {
     if (!st.pending || st.pending.type !== "media" || st.pending.step !== "collect")
-      return void (await render(env, chat, st, "Ye step ab active nahi hai."));
+      return void (await render(env, chat, st, "This step is no longer active."));
     const items = await takeMedia(env);
-    if (!items.length) return void (await render(env, chat, st, "Abhi koi photo nahi mili. Pehle photos bhejo."));
+    if (!items.length) return void (await render(env, chat, st, "No photos received yet. Send photos first."));
     return void (await apply(
       env,
       chat,
@@ -868,12 +874,12 @@ async function onCallback(env, cb) {
         s.pending.ready = true;
         s.pending.step = "ready";
       },
-      `${Math.min(items.length, 50)} image mili. Slideshow ya Collage chuno, phir ✅ Add.`
+      `${Math.min(items.length, 50)} image(s) received. Choose Slideshow or Collage, then tap ✅ Add.`
     ));
   }
 
   if (k === "ok") {
-    if (!st.pending || !st.pending.ready) return void (await render(env, chat, st, "Pehle content bhejo."));
+    if (!st.pending || !st.pending.ready) return void (await render(env, chat, st, "Send the content first."));
     return void (await apply(
       env,
       chat,
@@ -884,32 +890,32 @@ async function onCallback(env, cb) {
         else (s.container ? s.container.blocks : s.blocks).push({ t: s.pending.type, html: r.html, media: r.media });
         s.pending = null;
       },
-      "Jud gaya ✅ Menu se agla block chuno."
+      "Added ✅ Choose the next block from the menu."
     ));
   }
 
   if (k === "no") {
     await dropMedia(env);
     st.pending = null;
-    return void (await render(env, chat, st, "Cancel."));
+    return void (await render(env, chat, st, "Cancelled."));
   }
 
   if (k === "u") {
-    let note = "Kuch undo karne ko nahi hai.";
+    let note = "Nothing to undo.";
     if (st.container) {
-      if (st.container.blocks.length) note = `Expandable ka last block (${st.container.blocks.pop().t}) hata diya.`;
-      else note = "Expandable abhi khaali hai. Poora hatana ho to 🗑 Discard dabao.";
+      if (st.container.blocks.length) note = `Removed the last block (${st.container.blocks.pop().t}) of the expandable.`;
+      else note = "The expandable is empty. To remove it completely, tap 🗑 Discard.";
       return void (await render(env, chat, st, note));
     }
     if (st.blocks.length) {
       const b = st.blocks.pop();
-      note = `Last block (${b.t}) hata diya.`;
+      note = `Removed the last block (${b.t}).`;
     } else if (st.rows.length) {
       st.rows.pop();
-      note = "Last button row hata di.";
+      note = "Removed the last button row.";
     } else if (st.banner) {
       st.banner = null;
-      note = "Banner hata diya.";
+      note = "Banner removed.";
     }
     return void (await render(env, chat, st, note));
   }
@@ -918,14 +924,14 @@ async function onCallback(env, cb) {
     await dropMedia(env);
     const f = freshState(st.target);
     f.ui = st.ui;
-    return void (await render(env, chat, f, "Sab saaf."));
+    return void (await render(env, chat, f, "Everything cleared."));
   }
 
   if (k === "c") {
-    // band ho chuke last expandable me dobara jodna
+    // add more to the last (already closed) expandable
     if (v === "reopen") {
       const last = st.blocks[st.blocks.length - 1];
-      if (st.container || !last || !last.c) return void (await render(env, chat, st, "Dobara kholne ke liye last block expandable hona chahiye."));
+      if (st.container || !last || !last.c) return void (await render(env, chat, st, "To reopen, the last block must be an expandable."));
       return void (await apply(
         env,
         chat,
@@ -933,27 +939,27 @@ async function onCallback(env, cb) {
         (s) => {
           s.container = s.blocks.pop().c;
         },
-        `Expandable "${last.c.title}" wapas khula. Andar aur block jodo.`
+        `Expandable "${last.c.title}" reopened. Add more blocks inside.`
       ));
     }
     const c = st.container;
-    if (!c) return void (await render(env, chat, st, "Koi expandable khula nahi hai."));
+    if (!c) return void (await render(env, chat, st, "No expandable is open."));
     if (v === "open") {
       c.open = !c.open;
-      return void (await render(env, chat, st, c.open ? "Ye expandable khula (open) dikhega." : "Ye band rahega, tap karne pe khulega."));
+      return void (await render(env, chat, st, c.open ? "This expandable will be shown expanded (open)." : "This one will stay collapsed and open when tapped."));
     }
     if (v === "drop") {
       await dropMedia(env);
       st.container = null;
       st.pending = null;
-      return void (await render(env, chat, st, "Expandable hata diya."));
+      return void (await render(env, chat, st, "Expandable removed."));
     }
     if (v === "close") {
-      if (st.pending) return void (await render(env, chat, st, "Pehle chal rahe step ko ✅ Add ya ❌ Cancel karo."));
+      if (st.pending) return void (await render(env, chat, st, "First finish the current step with ✅ Add or ❌ Cancel."));
       if (!c.blocks.length) {
-        // khaali expandable post me nahi ja sakta, to hata ke main msg pe wapas
+        // an empty expandable cannot go into the post, so remove it and go back to the main message
         st.container = null;
-        return void (await render(env, chat, st, "Expandable khaali tha, isliye hata diya. Main message pe wapas ✅"));
+        return void (await render(env, chat, st, "The expandable was empty, so it was removed. Back to the main message ✅"));
       }
       return void (await apply(
         env,
@@ -965,34 +971,34 @@ async function onCallback(env, cb) {
           s.blocks.push({ t: "expand", html: detailsHtml(s.container, inner), media, c: JSON.parse(JSON.stringify(s.container)) });
           s.container = null;
         },
-        "Expandable jud gaya ✅ Main message pe wapas. Agla block chuno."
+        "Expandable added ✅ Back to the main message. Choose the next block."
       ));
     }
     return;
   }
 
   if (k === "send") {
-    if (st.container) return void (await render(env, chat, st, "Pehle ⬅️ Main msg pe wapas dabao, phir Send."));
-    if (st.pending) return void (await render(env, chat, st, "Pehle chal rahe step ko ✅ Add ya ❌ Cancel karo."));
-    if (!payload(st, false)) return void (await render(env, chat, st, "Abhi kuch jodo nahi hai."));
+    if (st.container) return void (await render(env, chat, st, "First tap ⬅️ Back to main message, then Send."));
+    if (st.pending) return void (await render(env, chat, st, "First finish the current step with ✅ Add or ❌ Cancel."));
+    if (!payload(st, false)) return void (await render(env, chat, st, "Nothing has been added yet."));
     st.confirm = true;
     return void (await render(env, chat, st));
   }
 
   if (k === "back") {
     st.confirm = false;
-    return void (await render(env, chat, st, "Theek hai."));
+    return void (await render(env, chat, st, "Okay."));
   }
 
   if (k === "yes") {
     const pl = payload(st, false);
-    if (!pl) return void (await render(env, chat, st, "Abhi kuch jodo nahi hai."));
+    if (!pl) return void (await render(env, chat, st, "Nothing has been added yet."));
     const target = st.target || channel(env);
     const r = await tg(env, "sendRichMessage", { chat_id: target, ...pl });
     if (r.ok) {
       const f = freshState(st.target);
       f.ui = st.ui;
-      return void (await render(env, chat, f, `✅ Post ho gaya: ${target}`));
+      return void (await render(env, chat, f, `✅ Posted: ${target}`));
     }
     st.confirm = false;
     return void (
@@ -1000,7 +1006,7 @@ async function onCallback(env, cb) {
         env,
         chat,
         st,
-        `❌ Channel me nahi gaya:\n${r.description || "?"}\n\nCheck: bot ${target} me admin hai? Target sahi hai?`
+        `❌ Could not post to the channel:\n${r.description || "?"}\n\nCheck: is the bot an admin in ${target}? Is the target correct?`
       )
     );
   }
@@ -1020,9 +1026,9 @@ async function handle(env, update) {
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
-    const secret = (env.WEBHOOK_SECRET || "").trim(); // GitHub secret me stray space/newline ho to ignore
+    const secret = (env.WEBHOOK_SECRET || "").trim(); // ignore stray spaces/newlines in the GitHub secret
 
-    // Ek baar browser me kholo: https://<worker-url>/setup?key=<WEBHOOK_SECRET>
+    // Open this once in a browser: https://<worker-url>/setup?key=<WEBHOOK_SECRET>
     if (req.method === "GET" && url.pathname === "/setup") {
       const key = (url.searchParams.get("key") || "").trim();
       if (!secret || key !== secret) return new Response("forbidden", { status: 403 });
@@ -1039,7 +1045,7 @@ export default {
         return new Response("forbidden", { status: 403 });
       const update = await req.json();
       ctx.waitUntil(handle(env, update));
-      return new Response("ok"); // hamesha 200, warna Telegram retry karta rahega
+      return new Response("ok"); // always 200, otherwise Telegram keeps retrying
     }
 
     return new Response("rich bot running");
