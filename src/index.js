@@ -1049,26 +1049,39 @@ async function runYt(env, force = false, only = null) {
 async function ytCommand(env, msg, cmdText) {
   const [cmd0, ...args] = cmdText.split(/\s+/);
   const cmd = cmd0.split("@")[0].toLowerCase();
-  if (!["/ytset", "/ytlist", "/ytdel", "/ytnow", "/ytshorts"].includes(cmd)) return false;
+  if (!["/yt", "/ytset", "/ytlist", "/ytdel", "/ytnow", "/ytshorts"].includes(cmd)) return false;
   const chat = msg.chat.id;
   const thread = msg.message_thread_id;
   const reply = (text) => tg(env, "sendMessage", { chat_id: chat, text, ...(thread ? { message_thread_id: thread } : {}) });
   const y = await getYt(env);
 
-  if (cmd === "/ytset") {
-    const last = args[args.length - 1];
-    const hasHours = args.length > 1 && /^\d+$/.test(last);
-    const res = await resolveYt(hasHours ? args.slice(0, -1).join(" ") : args.join(" "));
+  if (cmd === "/yt" || cmd === "/ytset") {
+    // /yt <channel> [3h] [shorts|noshorts]   (send it inside the topic where the videos should go)
+    let every = 3;
+    let noShorts = false;
+    const rest = [];
+    for (const a of args) {
+      const t = a.toLowerCase();
+      if (/^\d+h?$/.test(t)) every = Math.min(Math.max(parseInt(t, 10), 1), 48);
+      else if (["shorts", "short"].includes(t)) noShorts = false;
+      else if (["noshorts", "noshort", "skipshorts", "-shorts"].includes(t)) noShorts = true;
+      else rest.push(a);
+    }
+    const res = await resolveYt(rest.join(" "));
     if (res.error) {
-      await reply(`${res.error}\n\nUsage (send INSIDE the topic):\n/ytset <channel link | @handle | UC... id | playlist link> [hours]\nExample: /ytset @SomeChannel 3`);
+      await reply(
+        `${res.error}\n\nUsage (send INSIDE the topic):\n/yt <@handle | channel link | UC... id | playlist link> [hours] [shorts|noshorts]\n\nExamples:\n/yt @mememandir 3h shorts\n/yt @mememandir 6h noshorts`
+      );
       return true;
     }
-    const every = Math.min(Math.max(hasHours ? Number(last) : 3, 1), 48);
+    const old = y.watches.find((w) => w.id === res.id);
     y.watches = y.watches.filter((w) => w.id !== res.id);
-    const w = { id: res.id, feed: res.feed, chat_id: chat, thread_id: thread || null, every, seen: [], init: false, noShorts: false };
+    const w = { id: res.id, feed: res.feed, chat_id: chat, thread_id: thread || null, every, noShorts, seen: old ? old.seen : [], init: old ? old.init : false, name: old ? old.name : undefined };
     y.watches.push(w);
     await putYt(env, y);
-    await reply(`✅ Watching ${res.id} every ${every}h.\nNew videos go to this ${thread ? "topic" : "chat"} (title + link).\nTesting now…`);
+    await reply(
+      `✅ ${old ? "Updated" : "Watching"}: ${res.id}\n• every ${every}h\n• Shorts: ${noShorts ? "skipped" : "included"}\n• videos go to this ${thread ? "topic" : "chat"} (title + link)\nChecking now…`
+    );
     const out = await runYt(env, true, res.id);
     await reply(out.join("\n") || "Done.");
     return true;
