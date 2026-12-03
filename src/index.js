@@ -1,63 +1,68 @@
-// Cloudflare Worker: rich message channel poster bot (Telegram Bot API 10.x, sendRichMessage)
-// Webhook mode. Draft + banner state KV me rehta hai (binding: STATE).
+// Cloudflare Worker: step-by-step Rich Message builder bot (Telegram Bot API 10.x, sendRichMessage)
+// Webhook mode. State KV me rehta hai (binding: STATE).
 //
 // Env:
 //   BOT_TOKEN       (secret)  BotFather token
 //   OWNER_ID        (secret)  tumhara numeric Telegram user id
 //   WEBHOOK_SECRET  (secret)  random string, sirf A-Z a-z 0-9 _ -
-//   CHANNEL         (var)     default @toplexyupdates
+//   CHANNEL         (var)     default target channel
 
-export const TEMPLATE = `<b>crDroid 13.1 | Android 17</b>
+// ---------------------------------------------------------------- constants
 
-CMF Phone 1 • Tetris
-Date • 29/11/26
-<hr/>
-<details><summary>🖼️ Screenshots</summary>
-Screenshot 1 link
-Screenshot 2 link
-</details>
-<details><summary>📝 Changelog</summary>
-• Android 17 base
-• Latest security patch
-• Bug fixes
-</details>
-<details><summary>💡 Notes</summary>
-• Clean flash recommended
-• Backup your data first
-</details>
-<details><summary>🤝 Credits &amp; Testers</summary>
-• Team crDroid
-• Testers: @user1, @user2
-</details>
-<hr/>
-👨‍💻 Build by • @yourname
-💬 Chat • @yourchat
-🔔 Updates • @toplexyupdates
+const TAG = { b: "b", i: "i", u: "u", s: "s", x: "tg-spoiler", c: "code", h: "mark", sb: "sub", sp: "sup" };
+const FMT_ORDER = ["b", "i", "u", "s", "x", "c", "h", "sb", "sp"];
+const FMT_LABEL = { b: "B", i: "I", u: "U", s: "S", x: "Spoiler", c: "Code", h: "Mark", sb: "Sub", sp: "Sup" };
 
-#CrDroid #Vanilla #Unofficial
-btn: Download | https://example.com/rom.zip ; Mirror | https://example.com/mirror
-btn: PC Guide | https://example.com/guide ; Flasher | https://example.com/flasher
-`;
+const DEFAULT_OPTS = {
+  text: {},
+  heading: { level: 2 },
+  list: { kind: "bullet" },
+  quote: {},
+  expand: { open: false },
+  table: { header: true, bordered: true, striped: false },
+  formula: { block: true },
+  media: { kind: "slideshow" },
+  raw: {},
+  buttons: {},
+  banner: {},
+  target: {},
+};
+
+const PROMPT = {
+  banner: "🖼 Banner photo bhejo (ya image ka link).",
+  text: "📝 Text bhejo. Naye paragraph ke liye blank line chhodo.",
+  heading: "🔠 Heading ka text bhejo.",
+  list: "📋 List ke items bhejo, ek line = ek item.\nCheckbox list me tick ke liye line ke start me [x] likho.",
+  quote: "💬 Quote ka text bhejo.",
+  expand: "🔽 Expandable ka TITLE bhejo.",
+  table: "📊 Table bhejo: ek line = ek row, columns ko | se alag karo.\nBy default pehli row header hogi.",
+  formula: "➗ LaTeX formula bhejo, jaise:  x^2 + y^2 = z^2",
+  media: "🎞 Photos bhejo (kai ek saath bhi chalega) ya image links (http...). Phir ✅ Done dabao.",
+  raw: "🧩 Rich HTML bhejo (jaise <details><summary>..</summary>..</details>).",
+  buttons: "🔘 Buttons bhejo, ek line = ek row.\nFormat:  Naam | https://link ; Naam2 | https://link2",
+  target: "🎯 Channel ka username bhejo, jaise @toplexyupdates",
+};
 
 const HELP =
-  "Rich post bot ready.\n\n" +
-  "1) (optional) Banner photo bhejo, bina caption ke\n" +
-  "2) Post ka text bhejo (rich HTML)\n" +
-  "3) Preview dekho, phir 'Post karo' dabao\n\n" +
-  "Buttons: har line me\n" +
-  "btn: Name | https://link ; Name2 | https://link2\n" +
-  "(ek line = ek row)\n\n" +
-  "Banner link se: banner: https://image-url\n" +
-  "Doosre channel me bhejna ho: to: @channelname\n\n" +
-  "/template - example text\n" +
-  "/cancel - draft hatao";
+  "Rich post builder.\n\n" +
+  "Neeche menu se ek-ek block jodte jao. Har step ke baad poore message ka preview aata hai. " +
+  "Jab ready ho, 🚀 Send dabao.\n\n" +
+  "/new - sab saaf, naya post\n/cancel - chal rahe step ko cancel\n/menu - menu dobara dikhao";
 
-// Jo lines already block-level HTML hain, unhe <p> me wrap nahi karna.
+// ---------------------------------------------------------------- html helpers
+
+export const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const escAttr = (s) => esc(s).replace(/"/g, "&quot;");
+const linesHtml = (t) =>
+  t
+    .trim()
+    .split("\n")
+    .map((l) => esc(l.trim()))
+    .join("<br/>");
+
+// Raw HTML mode: plain lines ko <p> me, block tags jaise ke taise.
 const BLOCK_RE =
-  /^<\/?(details|summary|hr|p|h[1-6]|ul|ol|li|table|tr|td|th|blockquote|figure|img|tg-[a-z-]+)\b/i;
-
-// ---------------------------------------------------------------- helpers
-
+  /^<\/?(details|summary|hr|p|h[1-6]|ul|ol|li|table|tr|td|th|blockquote|aside|figure|img|tg-[a-z-]+)\b/i;
 export function toHtml(text) {
   const out = [];
   let buf = [];
@@ -79,47 +84,229 @@ export function toHtml(text) {
   return out.join("\n");
 }
 
-export function parseDraft(text, bannerFid = null) {
-  const rows = [];
-  const body = [];
-  let bannerUrl = null;
-  let to = null;
-  for (const line of text.split("\n")) {
-    const s = line.trim();
-    const low = s.toLowerCase();
-    if (low.startsWith("to:")) {
-      to = s.slice(3).trim() || null; // e.g. to: @toplexytest
-    } else if (low.startsWith("btn:")) {
-      const row = [];
-      for (const part of s.slice(4).split(";")) {
-        const i = part.lastIndexOf("|");
-        if (i > -1) {
-          const name = part.slice(0, i).trim();
-          const url = part.slice(i + 1).trim();
-          if (name && url) row.push({ text: name, url });
-        }
-      }
-      if (row.length) rows.push(row);
-    } else if (low.startsWith("banner:")) {
-      bannerUrl = s.slice(7).trim() || null;
-    } else body.push(line);
-  }
-  return { html: toHtml(body.join("\n")), rows, banner_url: bannerUrl, banner_fid: bannerFid, to };
+export function renderText(text, o = {}) {
+  return text
+    .trim()
+    .split(/\n\s*\n/)
+    .map(
+      (par) =>
+        "<p>" +
+        par
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((line) => {
+            let h = esc(line);
+            for (const k of FMT_ORDER) if (o[k]) h = `<${TAG[k]}>${h}</${TAG[k]}>`;
+            if (o.link) h = `<a href="${escAttr(o.link)}">${h}</a>`;
+            return h;
+          })
+          .join("<br/>") +
+        "</p>"
+    )
+    .join("\n");
 }
 
-export function buildPayload(draft) {
-  let html = draft.html;
-  const rich = {};
-  if (draft.banner_fid) {
-    html = '<img src="tg://photo?id=banner"/>\n' + html;
-    rich.media = [{ id: "banner", media: { type: "photo", media: draft.banner_fid } }];
-  } else if (draft.banner_url) {
-    html = `<img src="${draft.banner_url}"/>\n` + html;
+export function parseItems(text) {
+  return text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const m = l.match(/^(?:[-•*]|\d+[.)])?\s*(?:\[([xX ]?)\])?\s*(.*)$/);
+      return { text: (m[2] || "").trim(), checked: !!m[1] && /x/i.test(m[1]) };
+    })
+    .filter((i) => i.text);
+}
+
+export function renderList(items, kind) {
+  const li = (i) =>
+    kind === "check"
+      ? `<li><input type="checkbox"${i.checked ? " checked" : ""}/>${esc(i.text)}</li>`
+      : `<li>${esc(i.text)}</li>`;
+  const tag = kind === "number" ? "ol" : "ul";
+  return `<${tag}>${items.map(li).join("")}</${tag}>`;
+}
+
+export function parseTable(text) {
+  const rows = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      if (l.startsWith("|")) l = l.slice(1);
+      if (l.endsWith("|")) l = l.slice(0, -1);
+      return l.split("|").map((c) => c.trim());
+    });
+  return rows.filter((r) => !r.every((c) => /^:?-{2,}:?$/.test(c))); // markdown separator row hatao
+}
+
+export function renderTable(rows, o) {
+  const cols = Math.max(...rows.map((r) => r.length));
+  const attrs = (o.bordered ? " bordered" : "") + (o.striped ? " striped" : "");
+  const body = rows
+    .map((r, idx) => {
+      const cells = Array.from({ length: cols }, (_, c) => esc(r[c] || ""));
+      const tag = o.header && idx === 0 ? "th" : "td";
+      return "<tr>" + cells.map((c) => `<${tag}>${c}</${tag}>`).join("") + "</tr>";
+    })
+    .join("");
+  return `<table${attrs}>${body}</table>`;
+}
+
+export function parseButtons(text) {
+  const rows = [];
+  for (const line of text.split("\n")) {
+    const row = [];
+    for (const part of line.split(";")) {
+      const i = part.lastIndexOf("|");
+      if (i < 0) continue;
+      const name = part.slice(0, i).trim();
+      const url = part.slice(i + 1).trim();
+      if (name && /^(https?:\/\/|tg:\/\/)/i.test(url)) row.push({ text: name, url });
+    }
+    if (row.length) rows.push(row);
   }
-  rich.html = html;
-  const payload = { rich_message: rich };
-  if (draft.rows && draft.rows.length) payload.reply_markup = { inline_keyboard: draft.rows };
-  return payload;
+  return rows;
+}
+
+const isUrl = (s) => /^https?:\/\/\S+$/i.test(s);
+
+// pending -> {html, media?, rows?} ya null
+export function renderPending(p) {
+  if (!p || !p.ready) return null;
+  const d = p.data;
+  const o = p.opts;
+  switch (p.type) {
+    case "text":
+      return { html: renderText(d.text, o) };
+    case "heading":
+      return { html: `<h${o.level}>${esc(d.text)}</h${o.level}>` };
+    case "list":
+      return { html: renderList(d.items, o.kind) };
+    case "quote":
+      return { html: `<blockquote>${linesHtml(d.text)}</blockquote>` };
+    case "expand":
+      return {
+        html: `<details${o.open ? " open" : ""}><summary>${esc(d.title)}</summary><p>${linesHtml(d.body)}</p></details>`,
+      };
+    case "table":
+      return { html: renderTable(d.rows, o) };
+    case "formula":
+      return {
+        html: o.block
+          ? `<tg-math-block>${esc(d.tex)}</tg-math-block>`
+          : `<p><tg-math>${esc(d.tex)}</tg-math></p>`,
+      };
+    case "media": {
+      const media = [];
+      const imgs = d.imgs.map((im) => {
+        if (im.url) return `<img src="${escAttr(im.url)}"/>`;
+        media.push({ id: im.id, media: { type: "photo", media: im.fid } });
+        return `<img src="tg://photo?id=${im.id}"/>`;
+      });
+      return { html: `<tg-${o.kind}>${imgs.join("")}</tg-${o.kind}>`, media };
+    }
+    case "raw":
+      return { html: toHtml(d.html) };
+    case "buttons":
+      return { html: "", rows: d.rows };
+    default:
+      return null;
+  }
+}
+
+export function compose(st, withPending = true) {
+  const parts = [];
+  const media = [];
+  const rows = [...(st.rows || [])];
+  if (st.banner) {
+    if (st.banner.fid) {
+      parts.push('<img src="tg://photo?id=banner"/>');
+      media.push({ id: "banner", media: { type: "photo", media: st.banner.fid } });
+    } else parts.push(`<img src="${escAttr(st.banner.url)}"/>`);
+  }
+  for (const b of st.blocks) {
+    parts.push(b.html);
+    if (b.media) media.push(...b.media);
+  }
+  if (withPending) {
+    const r = renderPending(st.pending);
+    if (r) {
+      if (r.html) parts.push(r.html);
+      if (r.media) media.push(...r.media);
+      if (r.rows) rows.push(...r.rows);
+    }
+  }
+  return { html: parts.join("\n"), media, rows };
+}
+
+export function payload(st, withPending = true) {
+  const c = compose(st, withPending);
+  if (!c.html.trim()) return null;
+  const rich = { html: c.html };
+  if (c.media.length) rich.media = c.media;
+  const p = { rich_message: rich };
+  if (c.rows.length) p.reply_markup = { inline_keyboard: c.rows };
+  return p;
+}
+
+// ---------------------------------------------------------------- keyboards
+
+const btn = (text, data) => ({ text, callback_data: data });
+const tick = (on, t) => (on ? "✅ " : "") + t;
+
+const mainKb = () => [
+  [btn("🖼 Photo/Banner", "m:banner"), btn("📝 Text", "m:text")],
+  [btn("📋 List", "m:list"), btn("💬 Quote", "m:quote")],
+  [btn("🔽 Expandable", "m:expand"), btn("📊 Table", "m:table")],
+  [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
+  [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
+  [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
+  [btn("↩️ Undo", "u"), btn("🗑 Clear", "clr"), btn("🚀 Send", "send")],
+];
+
+function pendingKb(p) {
+  const o = p.opts;
+  const cancel = btn("❌ Cancel", "no");
+  if (!p.ready) {
+    const r = [];
+    if (p.type === "media" && p.step === "collect") r.push(btn("✅ Done", "done"));
+    r.push(cancel);
+    return [r];
+  }
+  if (p.step === "link") return [[btn("↩️ Link skip", "o:l"), cancel]];
+  const rows = [];
+  if (p.type === "text") {
+    for (let i = 0; i < FMT_ORDER.length; i += 3)
+      rows.push(FMT_ORDER.slice(i, i + 3).map((k) => btn(tick(o[k], FMT_LABEL[k]), "o:" + k)));
+    rows.push([btn(tick(!!o.link, "🔗 Link"), "o:l")]);
+  } else if (p.type === "list") {
+    rows.push([
+      btn(tick(o.kind === "check", "☑ Checkbox"), "o:k:check"),
+      btn(tick(o.kind === "bullet", "• Bullet"), "o:k:bullet"),
+      btn(tick(o.kind === "number", "1. Number"), "o:k:number"),
+    ]);
+  } else if (p.type === "table") {
+    rows.push([
+      btn(tick(o.header, "Header"), "o:header"),
+      btn(tick(o.bordered, "Border"), "o:bordered"),
+      btn(tick(o.striped, "Striped"), "o:striped"),
+    ]);
+  } else if (p.type === "formula") {
+    rows.push([btn(tick(o.block, "Block"), "o:k:block"), btn(tick(!o.block, "Inline"), "o:k:inline")]);
+  } else if (p.type === "media") {
+    rows.push([
+      btn(tick(o.kind === "slideshow", "Slideshow"), "o:k:slideshow"),
+      btn(tick(o.kind === "collage", "Collage"), "o:k:collage"),
+    ]);
+  } else if (p.type === "heading") {
+    rows.push([1, 2, 3].map((n) => btn(tick(o.level === n, "H" + n), "o:k:" + n)));
+  } else if (p.type === "expand") {
+    rows.push([btn(tick(o.open, "Khula (open) dikhao"), "o:open")]);
+  }
+  rows.push([btn("✅ Add", "ok"), cancel]);
+  return rows;
 }
 
 // ---------------------------------------------------------------- telegram + state
@@ -137,99 +324,403 @@ async function tg(env, method, params) {
   }
 }
 
-const say = (env, chat, text) => tg(env, "sendMessage", { chat_id: chat, text });
+const channel = (env) => env.CHANNEL || "@toplexyupdates";
+
+const freshState = (target = null) => ({
+  v: 2,
+  banner: null,
+  blocks: [],
+  rows: [],
+  pending: null,
+  target,
+  ui: [],
+  n: 1,
+  confirm: false,
+});
 
 async function getState(env) {
   const raw = await env.STATE.get("state");
-  return raw ? JSON.parse(raw) : { banner_fid: null, draft: null };
+  if (!raw) return freshState();
+  try {
+    const s = JSON.parse(raw);
+    return s.v === 2 ? s : freshState();
+  } catch {
+    return freshState();
+  }
 }
 const setState = (env, s) => env.STATE.put("state", JSON.stringify(s), { expirationTtl: 86400 });
 
-// ---------------------------------------------------------------- handlers
-
-async function sendPreview(env, chat, draft) {
-  const r = await tg(env, "sendRichMessage", { chat_id: chat, ...buildPayload(draft) });
-  if (!r.ok) {
-    await say(env, chat, `❌ Telegram error:\n${r.description || "?"}\n\nHTML check karo aur dobara bhejo.`);
-    return;
+// slideshow ke photos alag keys me jaate hain, taaki album ke saath-saath aate updates ek doosre ko overwrite na karein
+const mediaKey = (msgId, idx = 0) => `p:${String(msgId).padStart(12, "0")}-${idx}`;
+async function takeMedia(env) {
+  const out = [];
+  const l = await env.STATE.list({ prefix: "p:" });
+  const names = l.keys.map((k) => k.name).sort();
+  for (const name of names) {
+    const v = await env.STATE.get(name);
+    if (v) out.push(JSON.parse(v));
+    await env.STATE.delete(name);
   }
-  await tg(env, "sendMessage", {
-    chat_id: chat,
-    text: `Upar preview hai. ${draft.to || channel(env)} me bhejun?`,
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "✅ Post karo", callback_data: "post" },
-          { text: "❌ Cancel", callback_data: "cancel" },
-        ],
-      ],
-    },
-  });
+  return out;
+}
+async function dropMedia(env) {
+  await takeMedia(env);
 }
 
-const channel = (env) => env.CHANNEL || "@toplexyupdates";
+// ---------------------------------------------------------------- render (preview + menu)
+
+function statusLine(env, st) {
+  return (
+    `Blocks: ${st.blocks.length} • Banner: ${st.banner ? "✅" : "—"} • Button rows: ${st.rows.length}\n` +
+    `Target: ${st.target || channel(env)}`
+  );
+}
+
+// Preview + menu bhejta hai. Telegram ne preview reject kiya to error text return karta hai (menu nahi bhejta).
+async function render(env, chat, st, note) {
+  for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
+  st.ui = [];
+
+  const pl = payload(st, true);
+  if (pl) {
+    const r = await tg(env, "sendRichMessage", { chat_id: chat, ...pl });
+    if (!r.ok) return r.description || "unknown error";
+    if (r.result?.message_id) st.ui.push(r.result.message_id);
+  }
+
+  let kb;
+  if (st.confirm) kb = [[btn("✅ Haan, bhejo", "yes"), btn("↩️ Wapas", "back")]];
+  else if (st.pending) kb = pendingKb(st.pending);
+  else kb = mainKb();
+
+  const head = st.confirm ? `${st.target || channel(env)} me bhejun?` : note || (pl ? "Menu se agla block chuno." : HELP);
+  const m = await tg(env, "sendMessage", {
+    chat_id: chat,
+    text: `${head}\n\n${statusLine(env, st)}`,
+    reply_markup: { inline_keyboard: kb },
+  });
+  if (m.result?.message_id) st.ui.push(m.result.message_id);
+  await setState(env, st);
+  return null;
+}
+
+// State badlo, preview bhejo; Telegram reject kare to badlav undo.
+async function apply(env, chat, st, mutate, note) {
+  const snap = JSON.stringify(st);
+  mutate(st);
+  const err = await render(env, chat, st, note);
+  if (err) {
+    const back = JSON.parse(snap);
+    await render(env, chat, back, `❌ Telegram ne preview reject kiya:\n${err}\n\n(Badlav undo kar diya.)`);
+  }
+}
+
+// ---------------------------------------------------------------- pending flow
+
+function startPending(st, type) {
+  st.pending = {
+    type,
+    step: type === "expand" ? "title" : "collect",
+    ready: false,
+    data: {},
+    opts: { ...DEFAULT_OPTS[type] },
+  };
+  st.confirm = false;
+}
+
+// user ka text current step me consume karo. Error text return karta hai (ya null).
+function consumeText(st, text) {
+  const p = st.pending;
+  const d = p.data;
+
+  if (p.step === "link") {
+    if (!/^(https?:\/\/|tg:\/\/|mailto:)\S+$/i.test(text)) return "Link galat hai. https://... wala link bhejo.";
+    p.opts.link = text;
+    p.step = "ready";
+    return null;
+  }
+  if (p.type === "expand") {
+    if (p.step === "title") {
+      d.title = text.split("\n")[0].trim();
+      p.step = "body";
+      return null;
+    }
+    d.body = text;
+    p.ready = true;
+    p.step = "ready";
+    return null;
+  }
+
+  switch (p.type) {
+    case "text":
+    case "quote":
+      d.text = text;
+      break;
+    case "heading":
+      d.text = text.split("\n")[0].trim();
+      break;
+    case "list": {
+      const items = parseItems(text);
+      if (!items.length) return "Koi item nahi mila. Ek line me ek item likho.";
+      d.items = items;
+      break;
+    }
+    case "table": {
+      const rows = parseTable(text);
+      if (!rows.length) return "Table khaali hai.";
+      if (Math.max(...rows.map((r) => r.length)) > 20) return "Table me max 20 columns allowed hain.";
+      d.rows = rows;
+      break;
+    }
+    case "formula":
+      d.tex = text;
+      break;
+    case "raw":
+      d.html = text;
+      break;
+    case "buttons": {
+      const rows = parseButtons(text);
+      if (!rows.length) return "Format galat hai. Aise likho:\nNaam | https://link ; Naam2 | https://link2";
+      d.rows = rows;
+      break;
+    }
+    case "target":
+      if (!/^@[A-Za-z0-9_]{4,}$/.test(text) && !/^-?\d{5,}$/.test(text)) return "Aise bhejo: @channelusername";
+      st.target = text;
+      st.pending = null;
+      return null;
+    case "banner":
+      if (!isUrl(text)) return "Photo bhejo ya https://... image link.";
+      st.banner = { url: text };
+      st.pending = null;
+      return null;
+    default:
+      return "Ye step text nahi leta.";
+  }
+  p.ready = true;
+  p.step = "ready";
+  return null;
+}
+
+function toggleOpt(st, key, val) {
+  const p = st.pending;
+  if (!p || !p.ready) return;
+  const o = p.opts;
+  if (key === "l") {
+    if (p.step === "link") p.step = "ready";
+    else if (o.link) delete o.link;
+    else p.step = "link";
+    return;
+  }
+  if (key === "k") {
+    if (p.type === "list") o.kind = val;
+    else if (p.type === "formula") o.block = val === "block";
+    else if (p.type === "media") o.kind = val;
+    else if (p.type === "heading") o.level = Number(val);
+    return;
+  }
+  o[key] = !o[key];
+}
+
+const LINK_PROMPT = "🔗 Link bhejo (https://...). Ye poore text pe lagega.";
+
+// ---------------------------------------------------------------- handlers
 
 async function onMessage(env, msg) {
   if (String(msg.from?.id) !== String(env.OWNER_ID)) return; // private bot
   const chat = msg.chat.id;
-  const text = (msg.text || msg.caption || "").trim();
-  const state = await getState(env);
+  const text = (msg.text || "").trim();
+  const caption = (msg.caption || "").trim();
+  const st = await getState(env);
+  const p = st.pending;
 
-  if (msg.photo) {
-    state.banner_fid = msg.photo[msg.photo.length - 1].file_id;
-    if (!text) {
-      await setState(env, state);
-      await say(env, chat, "Banner save ✅ Ab post ka text bhejo.");
-      return;
+  // commands
+  if (text.startsWith("/")) {
+    const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
+    if (cmd === "/new") {
+      await dropMedia(env);
+      const f = freshState(st.target);
+      f.ui = st.ui;
+      return void (await render(env, chat, f, "Naya post shuru. Menu se block chuno."));
     }
+    if (cmd === "/cancel") {
+      await dropMedia(env);
+      st.pending = null;
+      st.confirm = false;
+      return void (await render(env, chat, st, "Step cancel."));
+    }
+    return void (await render(env, chat, st, cmd === "/start" ? HELP : undefined));
   }
 
-  const cmd = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
-  if (cmd === "/start" || cmd === "/help") {
-    await say(env, chat, HELP);
-  } else if (cmd === "/template") {
-    await say(env, chat, TEMPLATE); // plain text, copy kar sako
-  } else if (cmd === "/cancel") {
-    await setState(env, { banner_fid: null, draft: null });
-    await say(env, chat, "Draft aur banner hata diya.");
-  } else if (text) {
-    state.draft = parseDraft(text, state.banner_fid);
-    await setState(env, state);
-    await sendPreview(env, chat, state.draft);
+  // photo
+  if (msg.photo) {
+    const fid = msg.photo[msg.photo.length - 1].file_id;
+    if (p && p.type === "media" && p.step === "collect") {
+      await env.STATE.put(mediaKey(msg.message_id), JSON.stringify({ fid }), { expirationTtl: 3600 });
+      return; // preview "Done" pe aayega
+    }
+    // koi bhi aur jagah photo = banner; caption ho to wo text block ban jaata hai
+    return void (await apply(
+      env,
+      chat,
+      st,
+      (s) => {
+        s.banner = { fid };
+        if (s.pending && s.pending.type === "banner") s.pending = null;
+        if (caption) s.blocks.push({ t: "text", html: renderText(caption) });
+      },
+      caption ? "Banner set, caption text block ban gaya." : "Banner set ✅"
+    ));
+  }
+
+  if (!text) return;
+
+  // slideshow: image links collect
+  if (p && p.type === "media" && p.step === "collect") {
+    const urls = text.split("\n").map((l) => l.trim()).filter(isUrl);
+    if (!urls.length) return void (await render(env, chat, st, "Photos ya http... image links bhejo, phir ✅ Done."));
+    let i = 0;
+    for (const url of urls) await env.STATE.put(mediaKey(msg.message_id, i++), JSON.stringify({ url }), { expirationTtl: 3600 });
+    return;
+  }
+
+  if (!p) return void (await render(env, chat, st, "Pehle menu se koi option chuno."));
+
+  // text consume (error aaye to state na badlo)
+  let consumeErr = null;
+  await apply(
+    env,
+    chat,
+    st,
+    (s) => {
+      consumeErr = consumeText(s, text);
+    },
+    undefined
+  );
+  if (consumeErr) {
+    const s2 = await getState(env);
+    await render(env, chat, s2, "⚠️ " + consumeErr);
   }
 }
 
 async function onCallback(env, cb) {
   if (String(cb.from?.id) !== String(env.OWNER_ID)) return;
   const chat = cb.message.chat.id;
-  const answer = (text) => tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text });
+  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
+  const st = await getState(env);
+  const [k, v, w] = (cb.data || "").split(":");
 
-  if (cb.data === "cancel") {
-    const s = await getState(env);
-    s.draft = null;
-    await setState(env, s);
-    await answer("Cancel");
-    return;
-  }
-  if (cb.data === "post") {
-    const s = await getState(env);
-    if (!s.draft) {
-      await answer("Koi draft nahi hai");
-      return;
+  if (k === "m") {
+    if (v === "divider") {
+      return void (await apply(env, chat, st, (s) => s.blocks.push({ t: "divider", html: "<hr/>" }), "Divider jud gaya ✅"));
     }
-    const target = s.draft.to || channel(env);
-    const r = await tg(env, "sendRichMessage", { chat_id: target, ...buildPayload(s.draft) });
+    return void (await apply(env, chat, st, (s) => startPending(s, v), PROMPT[v]));
+  }
+
+  if (k === "o") {
+    const wasLink = st.pending && st.pending.step === "link";
+    return void (await apply(
+      env,
+      chat,
+      st,
+      (s) => toggleOpt(s, v, w),
+      st.pending && st.pending.step !== "link" && v === "l" && !st.pending.opts.link ? LINK_PROMPT : wasLink ? "Link skip." : "Preview update ✅"
+    ));
+  }
+
+  if (k === "done") {
+    if (!st.pending || st.pending.type !== "media" || st.pending.step !== "collect")
+      return void (await render(env, chat, st, "Ye step ab active nahi hai."));
+    const items = await takeMedia(env);
+    if (!items.length) return void (await render(env, chat, st, "Abhi koi photo nahi mili. Pehle photos bhejo."));
+    return void (await apply(
+      env,
+      chat,
+      st,
+      (s) => {
+        s.pending.data.imgs = items.slice(0, 50).map((it) => (it.fid ? { fid: it.fid, id: "m" + s.n++ } : { url: it.url }));
+        s.pending.ready = true;
+        s.pending.step = "ready";
+      },
+      `${Math.min(items.length, 50)} image mili. Slideshow ya Collage chuno, phir ✅ Add.`
+    ));
+  }
+
+  if (k === "ok") {
+    if (!st.pending || !st.pending.ready) return void (await render(env, chat, st, "Pehle content bhejo."));
+    return void (await apply(
+      env,
+      chat,
+      st,
+      (s) => {
+        const r = renderPending(s.pending);
+        if (s.pending.type === "buttons") s.rows.push(...r.rows);
+        else s.blocks.push({ t: s.pending.type, html: r.html, media: r.media });
+        s.pending = null;
+      },
+      "Jud gaya ✅ Menu se agla block chuno."
+    ));
+  }
+
+  if (k === "no") {
+    await dropMedia(env);
+    st.pending = null;
+    return void (await render(env, chat, st, "Cancel."));
+  }
+
+  if (k === "u") {
+    let note = "Kuch undo karne ko nahi hai.";
+    if (st.blocks.length) {
+      const b = st.blocks.pop();
+      note = `Last block (${b.t}) hata diya.`;
+    } else if (st.rows.length) {
+      st.rows.pop();
+      note = "Last button row hata di.";
+    } else if (st.banner) {
+      st.banner = null;
+      note = "Banner hata diya.";
+    }
+    return void (await render(env, chat, st, note));
+  }
+
+  if (k === "clr") {
+    await dropMedia(env);
+    const f = freshState(st.target);
+    f.ui = st.ui;
+    return void (await render(env, chat, f, "Sab saaf."));
+  }
+
+  if (k === "send") {
+    if (st.pending) return void (await render(env, chat, st, "Pehle chal rahe step ko ✅ Add ya ❌ Cancel karo."));
+    if (!payload(st, false)) return void (await render(env, chat, st, "Abhi kuch jodo nahi hai."));
+    st.confirm = true;
+    return void (await render(env, chat, st));
+  }
+
+  if (k === "back") {
+    st.confirm = false;
+    return void (await render(env, chat, st, "Theek hai."));
+  }
+
+  if (k === "yes") {
+    const pl = payload(st, false);
+    if (!pl) return void (await render(env, chat, st, "Abhi kuch jodo nahi hai."));
+    const target = st.target || channel(env);
+    const r = await tg(env, "sendRichMessage", { chat_id: target, ...pl });
     if (r.ok) {
-      await answer("Post ho gaya ✅");
-      await setState(env, { banner_fid: null, draft: null });
-    } else {
-      await answer("Fail ❌");
-      await say(
+      const f = freshState(st.target);
+      f.ui = st.ui;
+      return void (await render(env, chat, f, `✅ Post ho gaya: ${target}`));
+    }
+    st.confirm = false;
+    return void (
+      await render(
         env,
         chat,
-        `❌ Channel me nahi gaya:\n${r.description || "?"}\n\nCheck: bot channel me admin hai? CHANNEL sahi hai?`
-      );
-    }
+        st,
+        `❌ Channel me nahi gaya:\n${r.description || "?"}\n\nCheck: bot ${target} me admin hai? Target sahi hai?`
+      )
+    );
   }
 }
 
@@ -238,7 +729,7 @@ async function handle(env, update) {
     if (update.message) await onMessage(env, update.message);
     else if (update.callback_query) await onCallback(env, update.callback_query);
   } catch (e) {
-    console.log("handler error", String(e));
+    console.log("handler error", String(e), e && e.stack);
   }
 }
 
@@ -252,15 +743,7 @@ export default {
     // Ek baar browser me kholo: https://<worker-url>/setup?key=<WEBHOOK_SECRET>
     if (req.method === "GET" && url.pathname === "/setup") {
       const key = (url.searchParams.get("key") || "").trim();
-      if (!secret || key !== secret) {
-        // TEMP DEBUG (baad me hata denge): sirf length aur case-check batata hai, secret nahi.
-        const hint = !secret
-          ? "Worker me WEBHOOK_SECRET set hi nahi hai"
-          : `key length ${key.length}, expected ${secret.length}, case-insensitive match: ${
-              key.toLowerCase() === secret.toLowerCase() ? "yes (capital/small galat)" : "no"
-            }`;
-        return new Response("forbidden - " + hint, { status: 403 });
-      }
+      if (!secret || key !== secret) return new Response("forbidden", { status: 403 });
       const r = await tg(env, "setWebhook", {
         url: url.origin + "/webhook",
         secret_token: secret,
