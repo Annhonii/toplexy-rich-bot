@@ -10,7 +10,3 @@ CHANNEL = "@toplexytest"
 [[kv_namespaces]]
 binding = "STATE"
 id = "59ea6ef98d1d44069c7dfbe961bea632"
-
-# Runs every hour; each subreddit has its own interval (see /redditset)
-[triggers]
-crons = ["0 * * * *"]
