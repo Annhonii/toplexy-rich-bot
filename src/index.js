@@ -182,7 +182,7 @@ export function renderPending(p) {
     case "text":
       return { html: renderText(d.text, o) };
     case "heading":
-      return { html: `<h${o.level}>${esc(d.text)}</h${o.level}>` };
+      return { html: o.level ? `<h${o.level}>${esc(d.text)}</h${o.level}>` : `<p>${esc(d.text)}</p>` }; // level 0 = normal text
     case "list":
       return { html: renderList(d.items, o.kind) };
     case "quote":
@@ -325,7 +325,9 @@ function pendingKb(p) {
       btn(tick(o.kind === "collage", "Collage"), "o:k:collage"),
     ]);
   } else if (p.type === "heading") {
-    rows.push([1, 2, 3].map((n) => btn(tick(o.level === n, "H" + n), "o:k:" + n)));
+    const lv = (n) => btn(tick(o.level === n, n ? "H" + n : "Normal"), "o:k:" + n);
+    rows.push([lv(0), lv(1), lv(2), lv(3)]);
+    rows.push([lv(4), lv(5), lv(6)]);
   } else if (p.type === "expand") {
     rows.push([btn(tick(o.open, "Khula (open) dikhao"), "o:open")]);
   }
