@@ -382,7 +382,8 @@ const mainKb = (st) => [
   [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
   [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
-  [btn("📜 History", "h:list"), ...(st && st.editing ? [btn("❌ Stop editing", "h:x")] : [])],
+  [btn("🧱 Edit blocks", "b:list"), btn("📜 History", "h:list")],
+  ...(st && st.editing ? [[btn("❌ Stop editing", "h:x")]] : []),
   ...(st && st.blocks.length && st.blocks[st.blocks.length - 1].c
     ? [[btn("🔽 Add more to the last expandable", "c:reopen")]]
     : []),
@@ -634,6 +635,59 @@ async function onHistory(env, chat, st, parts) {
     f.ui = st.ui;
     f.editing = { id: it.id, chat_id: it.chat_id, message_id: it.message_id, name: it.name };
     return render(env, chat, f, `✏️ Editing message #${it.id}. Change blocks with the menu (Undo/Clear work too), then tap ✏️ Update.`);
+  }
+}
+
+// ---------------------------------------------------------------- edit existing blocks
+
+const REPLACEABLE = ["text", "quote", "list", "table", "formula", "heading", "raw"];
+async function onBlocks(env, chat, st, parts) {
+  const [, v, a] = parts;
+  const i = Number(a);
+  if (st.container || st.pending)
+    return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel) or go back to the main message.");
+  const back = [btn("⬅️ Back to builder", "h:back")];
+  if (v === "list") {
+    if (!st.blocks.length) return screen(env, chat, st, "No blocks yet. Add something first.", [back]);
+    const kb = st.blocks.map((b, n) => [btn(`${n + 1}. ${b.t} • ${(stripTags(b.html) || "—").slice(0, 30)}`, `b:s:${n}`)]);
+    kb.push(back);
+    return screen(env, chat, st, "🧱 Pick a block to edit, move or delete:", kb);
+  }
+  const b = st.blocks[i];
+  if (!b) return screen(env, chat, st, "That block no longer exists.", [back]);
+  if (v === "s") {
+    const kb = [];
+    if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
+    if (REPLACEABLE.includes(b.t)) kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
+    kb.push([btn("⬆️ Move up", `b:u:${i}`), btn("⬇️ Move down", `b:d:${i}`)]);
+    kb.push([btn("🗑 Delete", `b:x:${i}`)], [btn("⬅️ Blocks", "b:list")]);
+    return screen(env, chat, st, `Block ${i + 1} (${b.t})`, kb, payload({ ...freshState(), blocks: [b] }, false));
+  }
+  if (v === "e") {
+    await tg(env, "sendMessage", { chat_id: chat, text: b.html });
+    return apply(env, chat, st, (s) => {
+      startPending(s, "raw");
+      s.pending.at = i;
+      s.pending.keepMedia = true;
+    }, "✏️ The current HTML of the block is sent above. Copy it, change what you need and send it back.");
+  }
+  if (v === "r") {
+    return apply(env, chat, st, (s) => {
+      startPending(s, b.t);
+      s.pending.at = i;
+    }, PROMPT[b.t]);
+  }
+  if (v === "u" || v === "d") {
+    const j = v === "u" ? i - 1 : i + 1;
+    if (j < 0 || j >= st.blocks.length) return render(env, chat, st, "Can't move it further.");
+    return apply(env, chat, st, (s) => {
+      [s.blocks[i], s.blocks[j]] = [s.blocks[j], s.blocks[i]];
+    }, `Moved to position ${j + 1} ✅`);
+  }
+  if (v === "x") {
+    return apply(env, chat, st, (s) => {
+      s.blocks.splice(i, 1);
+    }, `Block ${i + 1} deleted ✅`);
   }
 }
 
@@ -946,6 +1000,7 @@ async function onCallback(env, cb) {
   const [k, v, w] = parts;
 
   if (k === "h") return void (await onHistory(env, chat, st, parts));
+  if (k === "b") return void (await onBlocks(env, chat, st, parts));
 
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
@@ -1019,7 +1074,14 @@ async function onCallback(env, cb) {
       (s) => {
         const r = renderPending(s.pending);
         if (s.pending.type === "buttons") s.rows.push(...r.rows);
-        else (s.container ? s.container.blocks : s.blocks).push({ t: s.pending.type, html: r.html, media: r.media });
+        else if (s.pending.at != null && s.blocks[s.pending.at]) {
+          const old = s.blocks[s.pending.at];
+          s.blocks[s.pending.at] = {
+            t: s.pending.keepMedia ? old.t : s.pending.type,
+            html: r.html,
+            media: s.pending.keepMedia ? old.media : r.media,
+          };
+        } else (s.container ? s.container.blocks : s.blocks).push({ t: s.pending.type, html: r.html, media: r.media });
         s.pending = null;
       },
       "Added ✅ Choose the next block from the menu."
