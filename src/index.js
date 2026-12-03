@@ -268,13 +268,16 @@ export function payload(st, withPending = true) {
 const btn = (text, data) => ({ text, callback_data: data });
 const tick = (on, t) => (on ? "✅ " : "") + t;
 
-const mainKb = () => [
+const mainKb = (st) => [
   [btn("🖼 Photo/Banner", "m:banner"), btn("📝 Text", "m:text")],
   [btn("📋 List", "m:list"), btn("💬 Quote", "m:quote")],
   [btn("🔽 Expandable", "m:expand"), btn("📊 Table", "m:table")],
   [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
   [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
+  ...(st && st.blocks.length && st.blocks[st.blocks.length - 1].c
+    ? [[btn("🔽 Last expandable me aur jodo", "c:reopen")]]
+    : []),
   [btn("↩️ Undo", "u"), btn("🗑 Clear", "clr"), btn("🚀 Send", "send")],
 ];
 
@@ -285,7 +288,7 @@ const containerKb = (st) => [
   [btn("➗ Formula", "m:formula"), btn("🖼 Photo", "m:photo")],
   [btn("🎞 Slideshow/Collage", "m:media"), btn("🔠 Heading", "m:heading")],
   [btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
-  [btn(tick(st.container.open, "Khula (open)"), "c:open"), btn("✅ Expandable band", "c:close")],
+  [btn(tick(st.container.open, "Khula (open)"), "c:open"), btn("⬅️ Main msg pe wapas", "c:close")],
   [btn("↩️ Undo", "u"), btn("🗑 Discard", "c:drop")],
 ];
 
@@ -420,10 +423,10 @@ async function render(env, chat, st, note) {
   if (st.confirm) kb = [[btn("✅ Haan, bhejo", "yes"), btn("↩️ Wapas", "back")]];
   else if (st.pending) kb = pendingKb(st.pending);
   else if (st.container) kb = containerKb(st);
-  else kb = mainKb();
+  else kb = mainKb(st);
 
   const idle = st.container
-    ? "Expandable ke andar block jodo. Ho jaye to ✅ Expandable band dabao."
+    ? "Expandable ke andar block jodo. Main message me wapas jaane ke liye ⬅️ Main msg pe wapas dabao."
     : pl
       ? "Menu se agla block chuno."
       : HELP;
@@ -645,7 +648,7 @@ async function onCallback(env, cb) {
 
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
-      return void (await render(env, chat, st, "Expandable ke andar ye option nahi hota. Pehle ✅ Expandable band karo."));
+      return void (await render(env, chat, st, "Expandable ke andar ye option nahi hota. Pehle ⬅️ Main msg pe wapas dabao."));
     if (v === "divider") {
       return void (await apply(
         env,
@@ -737,6 +740,20 @@ async function onCallback(env, cb) {
   }
 
   if (k === "c") {
+    // band ho chuke last expandable me dobara jodna
+    if (v === "reopen") {
+      const last = st.blocks[st.blocks.length - 1];
+      if (st.container || !last || !last.c) return void (await render(env, chat, st, "Dobara kholne ke liye last block expandable hona chahiye."));
+      return void (await apply(
+        env,
+        chat,
+        st,
+        (s) => {
+          s.container = s.blocks.pop().c;
+        },
+        `Expandable "${last.c.title}" wapas khula. Andar aur block jodo.`
+      ));
+    }
     const c = st.container;
     if (!c) return void (await render(env, chat, st, "Koi expandable khula nahi hai."));
     if (v === "open") {
@@ -751,7 +768,11 @@ async function onCallback(env, cb) {
     }
     if (v === "close") {
       if (st.pending) return void (await render(env, chat, st, "Pehle chal rahe step ko ✅ Add ya ❌ Cancel karo."));
-      if (!c.blocks.length) return void (await render(env, chat, st, "Andar abhi kuch nahi jodo. Pehle koi block jodo."));
+      if (!c.blocks.length) {
+        // khaali expandable post me nahi ja sakta, to hata ke main msg pe wapas
+        st.container = null;
+        return void (await render(env, chat, st, "Expandable khaali tha, isliye hata diya. Main message pe wapas ✅"));
+      }
       return void (await apply(
         env,
         chat,
@@ -759,17 +780,17 @@ async function onCallback(env, cb) {
         (s) => {
           const inner = s.container.blocks.map((b) => b.html);
           const media = s.container.blocks.flatMap((b) => b.media || []);
-          s.blocks.push({ t: "expand", html: detailsHtml(s.container, inner), media });
+          s.blocks.push({ t: "expand", html: detailsHtml(s.container, inner), media, c: JSON.parse(JSON.stringify(s.container)) });
           s.container = null;
         },
-        "Expandable jud gaya ✅ Menu se agla block chuno."
+        "Expandable jud gaya ✅ Main message pe wapas. Agla block chuno."
       ));
     }
     return;
   }
 
   if (k === "send") {
-    if (st.container) return void (await render(env, chat, st, "Pehle ✅ Expandable band karo, phir Send."));
+    if (st.container) return void (await render(env, chat, st, "Pehle ⬅️ Main msg pe wapas dabao, phir Send."));
     if (st.pending) return void (await render(env, chat, st, "Pehle chal rahe step ko ✅ Add ya ❌ Cancel karo."));
     if (!payload(st, false)) return void (await render(env, chat, st, "Abhi kuch jodo nahi hai."));
     st.confirm = true;
