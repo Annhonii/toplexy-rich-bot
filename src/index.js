@@ -382,10 +382,11 @@ const mainKb = (st) => [
   [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
   [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
+  [btn("📜 History", "h:list"), ...(st && st.editing ? [btn("❌ Stop editing", "h:x")] : [])],
   ...(st && st.blocks.length && st.blocks[st.blocks.length - 1].c
     ? [[btn("🔽 Add more to the last expandable", "c:reopen")]]
     : []),
-  [btn("↩️ Undo", "u"), btn("🗑 Clear", "clr"), btn("🚀 Send", "send")],
+  [btn("↩️ Undo", "u"), btn("🗑 Clear", "clr"), btn(st && st.editing ? "✏️ Update" : "🚀 Send", "send")],
 ];
 
 // This menu is shown while an expandable is open: blocks go inside it
@@ -485,6 +486,7 @@ const freshState = (target = null) => ({
   n: 1,
   confirm: false,
   container: null,
+  editing: null,
 });
 
 async function getState(env) {
@@ -516,12 +518,132 @@ async function dropMedia(env) {
   await takeMedia(env);
 }
 
+// ---------------------------------------------------------------- history (sent messages + edit)
+
+const HIST_MAX = 100;
+async function getHist(env) {
+  try {
+    const raw = await env.STATE.get("history");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return { seq: 0, counts: {}, items: [] };
+}
+const stripTags = (h) =>
+  String(h || "").replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ").trim();
+const snapOf = (st) => JSON.parse(JSON.stringify({ banner: st.banner, blocks: st.blocks, rows: st.rows }));
+const previewOf = (st) => {
+  const t = stripTags((st.blocks.find((b) => b.html) || {}).html || "");
+  return (t || (st.banner ? "🖼 Photo" : "(empty)")).slice(0, 40);
+};
+const fmtTime = (ts) =>
+  new Date(ts).toLocaleString("en-GB", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+
+async function recordSent(env, st, res, target) {
+  const chat = res.chat || {};
+  const cid = String(chat.id ?? target);
+  const name = chat.title || (chat.username ? "@" + chat.username : String(target));
+  const h = await getHist(env);
+  h.seq += 1;
+  h.counts[cid] = { name, count: ((h.counts[cid] || {}).count || 0) + 1 };
+  h.items.unshift({ id: h.seq, chat_id: cid, message_id: res.message_id, name, ts: Date.now(), preview: previewOf(st), snap: snapOf(st) });
+  h.items = h.items.slice(0, HIST_MAX);
+  await env.STATE.put("history", JSON.stringify(h));
+}
+async function recordEdited(env, id, st) {
+  const h = await getHist(env);
+  const it = h.items.find((x) => x.id === id);
+  if (it) {
+    it.snap = snapOf(st);
+    it.preview = previewOf(st);
+    it.edited = Date.now();
+    await env.STATE.put("history", JSON.stringify(h));
+  }
+}
+
+// plain screen (no preview): replaces the old UI messages
+async function screen(env, chat, st, text, kb, previewPl) {
+  for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
+  st.ui = [];
+  if (previewPl) {
+    const r = await tg(env, "sendRichMessage", { chat_id: chat, ...previewPl });
+    if (r.ok && r.result?.message_id) st.ui.push(r.result.message_id);
+  }
+  const m = await tg(env, "sendMessage", { chat_id: chat, text, reply_markup: { inline_keyboard: kb } });
+  if (m.result?.message_id) st.ui.push(m.result.message_id);
+  await setState(env, st);
+}
+
+async function onHistory(env, chat, st, parts) {
+  const [, v, a, b] = parts;
+  const h = await getHist(env);
+  const back = [btn("⬅️ Back to builder", "h:back")];
+  if (v === "x") {
+    const f = freshState(st.target);
+    f.ui = st.ui;
+    return render(env, chat, f, "Stopped editing. Draft cleared.");
+  }
+  if (v === "back") return render(env, chat, st, "Back to the builder.");
+  if (v === "list") {
+    const ids = Object.keys(h.counts);
+    const total = ids.reduce((n, i) => n + h.counts[i].count, 0);
+    if (!ids.length)
+      return screen(env, chat, st, "📜 History is empty. Messages sent from now on will be tracked here.", [back]);
+    const kb = ids.map((i) => [btn(`${h.counts[i].name} — ${h.counts[i].count} msg`, `h:c:${i}:0`)]);
+    kb.push(back);
+    return screen(env, chat, st, `📜 History\nTotal messages sent: ${total}\n\nPick a chat/channel:`, kb);
+  }
+  if (v === "c") {
+    const page = Number(b) || 0;
+    const info = h.counts[a];
+    const items = h.items.filter((x) => x.chat_id === a);
+    const PS = 5;
+    const slice = items.slice(page * PS, page * PS + PS);
+    const kb = slice.map((x) => [btn(`#${x.id} • ${fmtTime(x.ts)} • ${x.preview}`, `h:m:${x.id}`)]);
+    const nav = [];
+    if (page > 0) nav.push(btn("◀️ Prev", `h:c:${a}:${page - 1}`));
+    if ((page + 1) * PS < items.length) nav.push(btn("Next ▶️", `h:c:${a}:${page + 1}`));
+    if (nav.length) kb.push(nav);
+    kb.push([btn("⬅️ Chats", "h:list")]);
+    return screen(
+      env,
+      chat,
+      st,
+      `📜 ${info ? info.name : a}\nTotal sent: ${info ? info.count : 0}\n(Last ${HIST_MAX} messages are kept for editing; showing ${items.length}.)\n\nTap a message to open it:`,
+      kb
+    );
+  }
+  if (v === "m") {
+    const it = h.items.find((x) => x.id === Number(a));
+    if (!it) return screen(env, chat, st, "That message is no longer in history.", [[btn("⬅️ Chats", "h:list")]]);
+    const tmp = { ...freshState(), ...it.snap };
+    return screen(
+      env,
+      chat,
+      st,
+      `Message #${it.id} in ${it.name}\nSent: ${fmtTime(it.ts)}${it.edited ? `\nEdited: ${fmtTime(it.edited)}` : ""}`,
+      [[btn("✏️ Edit this message", `h:e:${it.id}`)], [btn("⬅️ Back", `h:c:${it.chat_id}:0`)]],
+      payload(tmp, false)
+    );
+  }
+  if (v === "e") {
+    const it = h.items.find((x) => x.id === Number(a));
+    if (!it) return screen(env, chat, st, "That message is no longer in history.", [[btn("⬅️ Chats", "h:list")]]);
+    await dropMedia(env);
+    const f = freshState(st.target);
+    Object.assign(f, JSON.parse(JSON.stringify(it.snap)));
+    f.ui = st.ui;
+    f.editing = { id: it.id, chat_id: it.chat_id, message_id: it.message_id, name: it.name };
+    return render(env, chat, f, `✏️ Editing message #${it.id}. Change blocks with the menu (Undo/Clear work too), then tap ✏️ Update.`);
+  }
+}
+
 // ---------------------------------------------------------------- render (preview + menu)
 
 function statusLine(env, st) {
   return (
     `Blocks: ${st.blocks.length} • Banner: ${st.banner ? "✅" : "—"} • Button rows: ${st.rows.length}\n` +
     `Target: ${st.target || channel(env)}` +
+    (st.editing ? `\n✏️ Editing message #${st.editing.id} (${st.editing.name})` : "") +
     (st.container ? `\n🔽 Expandable "${st.container.title}": ${st.container.blocks.length} block(s) inside` : "")
   );
 }
@@ -539,7 +661,10 @@ async function render(env, chat, st, note) {
   }
 
   let kb;
-  if (st.confirm) kb = [[btn("✅ Yes, send", "yes"), btn("↩️ Back", "back")]];
+  if (st.confirm)
+    kb = st.editing
+      ? [[btn("✅ Update message", "yes")], [btn("📤 Send as new post", "ynew")], [btn("↩️ Back", "back")]]
+      : [[btn("✅ Yes, send", "yes"), btn("↩️ Back", "back")]];
   else if (st.pending) kb = pendingKb(st.pending);
   else if (st.container) kb = containerKb(st);
   else kb = mainKb(st);
@@ -550,7 +675,11 @@ async function render(env, chat, st, note) {
       ? "Choose the next block from the menu."
       : HELP;
   const auto = st.pending ? pendingNote(st.pending) : null; // next question of the buttons flow
-  const head = st.confirm ? `Send to ${st.target || channel(env)}?` : note || auto || idle;
+  const head = st.confirm
+    ? st.editing
+      ? `Update message #${st.editing.id} in ${st.editing.name}?`
+      : `Send to ${st.target || channel(env)}?`
+    : note || auto || idle;
   const m = await tg(env, "sendMessage", {
     chat_id: chat,
     text: `${head}\n\n${statusLine(env, st)}`,
@@ -813,7 +942,10 @@ async function onCallback(env, cb) {
   const chat = cb.message.chat.id;
   await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
-  const [k, v, w] = (cb.data || "").split(":");
+  const parts = (cb.data || "").split(":");
+  const [k, v, w] = parts;
+
+  if (k === "h") return void (await onHistory(env, chat, st, parts));
 
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
@@ -924,6 +1056,7 @@ async function onCallback(env, cb) {
     await dropMedia(env);
     const f = freshState(st.target);
     f.ui = st.ui;
+    f.editing = st.editing || null;
     return void (await render(env, chat, f, "Everything cleared."));
   }
 
@@ -990,12 +1123,32 @@ async function onCallback(env, cb) {
     return void (await render(env, chat, st, "Okay."));
   }
 
-  if (k === "yes") {
+  if (k === "yes" || k === "ynew") {
     const pl = payload(st, false);
     if (!pl) return void (await render(env, chat, st, "Nothing has been added yet."));
+    const ed = k === "yes" ? st.editing : null;
+    if (ed) {
+      const r = await tg(env, "editMessageText", { chat_id: ed.chat_id, message_id: ed.message_id, ...pl });
+      const same = !r.ok && /not modified/i.test(r.description || "");
+      if (r.ok || same) {
+        await recordEdited(env, ed.id, st);
+        const f = freshState(st.target);
+        f.ui = st.ui;
+        return void (await render(env, chat, f, same ? `ℹ️ Nothing changed in #${ed.id}.` : `✅ Message #${ed.id} updated in ${ed.name}`));
+      }
+      st.confirm = false;
+      return void (
+        await render(env, chat, st, `❌ Could not edit the message:\n${r.description || "?"}\n\n(Edit via Telegram may not support this content, or the message was deleted. Use "Send as new post" instead.)`)
+      );
+    }
     const target = st.target || channel(env);
     const r = await tg(env, "sendRichMessage", { chat_id: target, ...pl });
     if (r.ok) {
+      try {
+        await recordSent(env, st, r.result || {}, target);
+      } catch (e) {
+        console.log("history error", String(e));
+      }
       const f = freshState(st.target);
       f.ui = st.ui;
       return void (await render(env, chat, f, `✅ Posted: ${target}`));
