@@ -39,7 +39,8 @@ const PROMPT = {
   formula: "➗ LaTeX formula bhejo, jaise:  x^2 + y^2 = z^2",
   media: "🎞 Photos bhejo (kai ek saath bhi chalega) ya image links (http...). Phir ✅ Done dabao.",
   raw: "🧩 Rich HTML bhejo (jaise <details><summary>..</summary>..</details>).",
-  buttons: "🔘 Buttons bhejo, ek line = ek row.\nFormat:  Naam | https://link ; Naam2 | https://link2",
+  buttons:
+    "🔘 Kitne buttons chahiye? Number bhejo (1 se 20).\n(Ya seedha ek saath: Naam | https://link ; Naam2 | https://link2, ek line = ek row)",
   target: "🎯 Channel ka username bhejo, jaise @toplexyupdates",
   photo: "🖼 Photo bhejo (ya image ka link), phir ✅ Done dabao.",
 };
@@ -171,10 +172,115 @@ export function parseButtons(text) {
   return rows;
 }
 
+// N buttons ke liye possible layouts (har row me max 4). Chhote N ke saare, bade N ke chune hue.
+export function layoutOptions(n) {
+  const comps = [];
+  const rec = (rem, cur) => {
+    if (!rem) return void comps.push(cur.slice());
+    for (let k = 1; k <= Math.min(4, rem); k++) {
+      cur.push(k);
+      rec(rem - k, cur);
+      cur.pop();
+    }
+  };
+  if (n <= 6) rec(n, []);
+  if (comps.length && comps.length <= 10) {
+    return comps.sort((a, b) => a.length - b.length || a.join().localeCompare(b.join()));
+  }
+  const set = new Map();
+  const add = (a) => set.set(a.join(","), a);
+  add(Array(n).fill(1)); // ek row me ek button
+  for (const w of [2, 3, 4]) {
+    const full = Math.floor(n / w);
+    const rem = n % w;
+    if (!full) continue;
+    const rows = Array(full).fill(w);
+    add(rem ? [...rows, rem] : rows);
+    if (rem) add([rem, ...rows]);
+  }
+  const alt = (a, b) => {
+    const out = [];
+    let s = 0;
+    for (let t = 0; s < n; t++) {
+      const k = Math.min(t % 2 ? b : a, n - s);
+      out.push(k);
+      s += k;
+    }
+    return out;
+  };
+  add(alt(1, 2));
+  add(alt(2, 1));
+  add(alt(1, 3));
+  add(alt(3, 1));
+  return [...set.values()].slice(0, 10);
+}
+
+export function layoutGrid(layouts) {
+  return layouts
+    .map((l, i) => `${i + 1})\n` + l.map((k) => "   " + Array(k).fill("⬜").join(" ")).join("\n"))
+    .join("\n\n");
+}
+
+// layout [2,1] + buttons -> inline keyboard rows (sirf wo buttons jinka naam aur link dono aa chuka)
+export function buildRows(layout, btns) {
+  const rows = [];
+  let k = 0;
+  for (const size of layout) {
+    const row = [];
+    for (let j = 0; j < size; j++) {
+      const b = btns[k++];
+      if (b && b.url) row.push({ text: b.text, url: b.url });
+    }
+    if (row.length) rows.push(row);
+  }
+  return rows;
+}
+
+function buttonsBack(p) {
+  const d = p.data;
+  if (p.ready) {
+    p.ready = false;
+    p.step = "bname";
+    d.i = d.n - 1;
+    d.btns.length = d.i;
+  } else if (p.step === "blink") {
+    p.step = "bname";
+  } else if (p.step === "bname") {
+    if (d.i > 0) {
+      d.i--;
+      d.btns.length = d.i;
+    } else {
+      delete d.layout;
+      p.step = (d.layouts || []).length > 1 ? "blayout" : "bcount";
+    }
+  } else if (p.step === "blayout") {
+    p.step = "bcount";
+  }
+}
+
+function pendingNote(p) {
+  if (p.type !== "buttons") return null;
+  const d = p.data;
+  switch (p.step) {
+    case "bcount":
+      return PROMPT.buttons;
+    case "blayout":
+      return "Layout chuno (neeche ka number dabao):\n\n" + layoutGrid(d.layouts);
+    case "bname":
+      return `Button ${d.i + 1}/${d.n}: NAAM bhejo.`;
+    case "blink":
+      return `Button ${d.i + 1}/${d.n} (${d.btns[d.i].text}): LINK bhejo (https://...).`;
+    default:
+      return "Saare buttons ready ✅ Preview dekho, phir ✅ Add dabao.";
+  }
+}
+
 const isUrl = (s) => /^https?:\/\/\S+$/i.test(s);
 
 // pending -> {html, media?, rows?} ya null
 export function renderPending(p) {
+  // buttons: layout chunne ke baad har button ke saath preview badalta rehta hai
+  if (p && p.type === "buttons" && p.data.layout) return { html: "", rows: buildRows(p.data.layout, p.data.btns || []) };
   if (!p || !p.ready) return null;
   const d = p.data;
   const o = p.opts;
@@ -255,6 +361,8 @@ export function compose(st, withPending = true) {
 
 export function payload(st, withPending = true) {
   const c = compose(st, withPending);
+  // sirf buttons ka preview dikhane ke liye placeholder (final send me nahi jaata)
+  if (!c.html.trim() && withPending && c.rows.length) c.html = "<p>(buttons ka preview)</p>";
   if (!c.html.trim()) return null;
   const rich = { html: c.html };
   if (c.media.length) rich.media = c.media;
@@ -295,6 +403,17 @@ const containerKb = (st) => [
 function pendingKb(p) {
   const o = p.opts;
   const cancel = btn("❌ Cancel", "no");
+  if (p.type === "buttons" && !p.ready) {
+    if (p.step === "blayout") {
+      const nums = p.data.layouts.map((_, i) => btn(String(i + 1), "bl:" + i));
+      const out = [];
+      for (let i = 0; i < nums.length; i += 5) out.push(nums.slice(i, i + 5));
+      out.push([btn("↩️ Wapas", "bb"), cancel]);
+      return out;
+    }
+    if (p.step === "bname" || p.step === "blink") return [[btn("↩️ Wapas", "bb"), cancel]];
+    return [[cancel]];
+  }
   if (!p.ready) {
     const r = [];
     if (p.type === "media" && p.step === "collect") r.push(btn("✅ Done", "done"));
@@ -334,6 +453,7 @@ function pendingKb(p) {
   } else if (p.type === "expand") {
     rows.push([btn(tick(o.open, "Khula (open) dikhao"), "o:open")]);
   }
+  if (p.type === "buttons") rows.push([btn("↩️ Last button badlo", "bb")]);
   rows.push([btn("✅ Add", "ok"), cancel]);
   return rows;
 }
@@ -430,7 +550,8 @@ async function render(env, chat, st, note) {
     : pl
       ? "Menu se agla block chuno."
       : HELP;
-  const head = st.confirm ? `${st.target || channel(env)} me bhejun?` : note || idle;
+  const auto = st.pending ? pendingNote(st.pending) : null; // buttons flow ka agla sawal
+  const head = st.confirm ? `${st.target || channel(env)} me bhejun?` : note || auto || idle;
   const m = await tg(env, "sendMessage", {
     chat_id: chat,
     text: `${head}\n\n${statusLine(env, st)}`,
@@ -458,7 +579,7 @@ function startPending(st, type) {
   const real = type === "photo" ? "media" : type; // "photo" = media block, kind photo
   st.pending = {
     type: real,
-    step: real === "expand" ? "title" : "collect",
+    step: real === "expand" ? "title" : real === "buttons" ? "bcount" : "collect",
     ready: false,
     data: {},
     opts: { ...DEFAULT_OPTS[real], ...(type === "photo" ? { kind: "photo" } : {}) },
@@ -513,10 +634,52 @@ function consumeText(st, text) {
       d.html = text;
       break;
     case "buttons": {
-      const rows = parseButtons(text);
-      if (!rows.length) return "Format galat hai. Aise likho:\nNaam | https://link ; Naam2 | https://link2";
-      d.rows = rows;
-      break;
+      if (p.step === "bcount") {
+        if (text.includes("|")) {
+          // quick format: Naam | link ; Naam2 | link2 (ek line = ek row)
+          const rows = parseButtons(text);
+          if (!rows.length) return "Format galat hai. Aise likho:\nNaam | https://link ; Naam2 | https://link2";
+          d.layout = rows.map((r) => r.length);
+          d.layouts = [d.layout];
+          d.btns = rows.flat();
+          d.n = d.btns.length;
+          d.i = d.n;
+          p.ready = true;
+          p.step = "ready";
+          return null;
+        }
+        const n = parseInt(text, 10);
+        if (!/^\d+$/.test(text) || n < 1 || n > 20)
+          return "1 se 20 ke beech ek number bhejo (ya seedha: Naam | https://link ; Naam2 | https://link2).";
+        d.n = n;
+        d.layouts = layoutOptions(n);
+        d.btns = [];
+        d.i = 0;
+        if (d.layouts.length === 1) {
+          d.layout = d.layouts[0];
+          p.step = "bname";
+        } else p.step = "blayout";
+        return null;
+      }
+      if (p.step === "blayout") return "Layout chunne ke liye neeche ke number wale buttons dabao.";
+      if (p.step === "bname") {
+        const name = text.split("\n")[0].trim();
+        if (!name || name.length > 64) return "Naam 1 se 64 characters ka hona chahiye.";
+        d.btns[d.i] = { text: name };
+        p.step = "blink";
+        return null;
+      }
+      if (p.step === "blink") {
+        if (!/^(https?:\/\/|tg:\/\/)\S+$/i.test(text)) return "Link galat hai. https://... wala link bhejo.";
+        d.btns[d.i].url = text;
+        d.i++;
+        if (d.i >= d.n) {
+          p.ready = true;
+          p.step = "ready";
+        } else p.step = "bname";
+        return null;
+      }
+      return null;
     }
     case "target":
       if (!/^@[A-Za-z0-9_]{4,}$/.test(text) && !/^-?\d{5,}$/.test(text)) return "Aise bhejo: @channelusername";
@@ -659,6 +822,25 @@ async function onCallback(env, cb) {
       ));
     }
     return void (await apply(env, chat, st, (s) => startPending(s, v), PROMPT[v]));
+  }
+
+  if (k === "bl") {
+    const bp = st.pending;
+    if (!bp || bp.type !== "buttons" || bp.step !== "blayout")
+      return void (await render(env, chat, st, "Ye step ab active nahi hai."));
+    const layout = bp.data.layouts[Number(v)];
+    if (!layout) return void (await render(env, chat, st, "Galat layout."));
+    return void (
+      await apply(env, chat, st, (s) => {
+        s.pending.data.layout = layout;
+        s.pending.step = "bname";
+      })
+    );
+  }
+
+  if (k === "bb") {
+    if (!st.pending || st.pending.type !== "buttons") return void (await render(env, chat, st, "Ye step ab active nahi hai."));
+    return void (await apply(env, chat, st, (s) => buttonsBack(s.pending)));
   }
 
   if (k === "o") {
