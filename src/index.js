@@ -385,8 +385,8 @@ const mainKb = (st) => [
   [btn("📋 List", "m:list"), btn("💬 Quote", "m:quote")],
   [btn("🔽 Expandable", "m:expand"), btn("📊 Table", "m:table")],
   [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
-  [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
-  [btn("📎 Document/File", "m:doc")],
+  [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("⬜ Space", "m:space")],
+  [btn("🧩 Raw HTML", "m:raw"), btn("📎 Document/File", "m:doc")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
   [btn("🧱 Edit blocks", "b:list"), btn("📜 History", "h:list")],
   ...(st && st.editing ? [[btn("❌ Stop editing", "h:x")]] : []),
@@ -402,8 +402,8 @@ const containerKb = (st) => [
   [btn("💬 Quote", "m:quote"), btn("📊 Table", "m:table")],
   [btn("➗ Formula", "m:formula"), btn("🖼 Photo", "m:photo")],
   [btn("🎞 Slideshow/Collage", "m:media"), btn("🔠 Heading", "m:heading")],
-  [btn("➖ Divider", "m:divider"), btn("🧩 Raw HTML", "m:raw")],
-  [btn("📎 Document/File", "m:doc")],
+  [btn("➖ Divider", "m:divider"), btn("⬜ Space", "m:space")],
+  [btn("🧩 Raw HTML", "m:raw"), btn("📎 Document/File", "m:doc")],
   [btn(tick(st.container.open, "Open"), "c:open"), btn("⬅️ Back to main message", "c:close")],
   [btn("↩️ Undo", "u"), btn("🗑 Discard", "c:drop")],
 ];
@@ -1046,6 +1046,15 @@ async function onCallback(env, cb) {
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
       return void (await render(env, chat, st, "This option is not available inside an expandable. First tap ⬅️ Back to main message."));
+    if (v === "space") {
+      return void (await apply(
+        env,
+        chat,
+        st,
+        (s) => (s.container ? s.container.blocks : s.blocks).push({ t: "space", html: "<p>&nbsp;</p>" }),
+        "Blank line added ✅"
+      ));
+    }
     if (v === "divider") {
       return void (await apply(
         env,
