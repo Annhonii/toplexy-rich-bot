@@ -405,7 +405,8 @@ const containerKb = (st) => [
   [btn("➖ Divider", "m:divider"), btn("⬜ Space", "m:space")],
   [btn("🧩 Raw HTML", "m:raw"), btn("📎 Document/File", "m:doc")],
   [btn("🧱 Edit blocks inside", "b:list")],
-  [btn(tick(st.container.open, "Open"), "c:open"), btn("⬅️ Back to main message", "c:close")],
+  [btn(tick(st.container.open, "📖 Opened by default"), "c:open")],
+  [btn("⬅️ Back to main message", "c:close")],
   [btn("↩️ Undo", "u"), btn("🗑 Discard", "c:drop")],
 ];
 
@@ -681,6 +682,7 @@ async function onBlocks(env, chat, st, parts) {
   if (v === "s") {
     const kb = [];
     if (!inside && b.t === "expand" && b.c) kb.push([btn("🔽 Open this expandable (add files/text/photos inside)", `b:o:${i}`)]);
+    if (!inside && b.t === "expand" && b.c) kb.push([btn(tick(b.c.open, "📖 Opened by default"), `b:t:${i}`)]);
     if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
     if (REPLACEABLE.includes(b.t)) kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
     kb.push([btn("⬆️ Move up", `b:u:${i}`), btn("⬇️ Move down", `b:d:${i}`)]);
@@ -695,6 +697,14 @@ async function onBlocks(env, chat, st, parts) {
     );
     kb.push([btn("⬅️ Blocks", "b:list")]);
     return screen(env, chat, st, `Block ${i + 1} (${b.t})`, kb, payload({ ...freshState(), blocks: [b] }, false));
+  }
+  if (v === "t") {
+    if (inside || !b.c) return;
+    return apply(env, chat, st, (s) => {
+      const c = s.blocks[i].c;
+      c.open = !c.open;
+      s.blocks[i].html = detailsHtml(c, c.blocks.map((x) => x.html));
+    }, b.c.open ? `"${b.c.title}" will now be collapsed by default.` : `"${b.c.title}" will now be opened by default.`);
   }
   if (v === "i") {
     const type = parts[3];
@@ -1300,7 +1310,7 @@ async function onCallback(env, cb) {
     if (!c) return void (await render(env, chat, st, "No expandable is open."));
     if (v === "open") {
       c.open = !c.open;
-      return void (await render(env, chat, st, c.open ? "This expandable will be shown expanded (open)." : "This one will stay collapsed and open when tapped."));
+      return void (await render(env, chat, st, c.open ? "📖 This expandable will be OPEN by default." : "This expandable will be collapsed by default (opens when tapped)."));
     }
     if (v === "drop") {
       await dropMedia(env);
