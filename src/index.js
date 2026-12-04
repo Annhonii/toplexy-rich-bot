@@ -652,6 +652,17 @@ async function onBlocks(env, chat, st, parts) {
   const [, v, a] = parts;
   const i = Number(a);
   if (v === "noop") return;
+  if (v === "o") {
+    const blk = st.blocks[i];
+    if (st.container || st.pending || !blk || !blk.c)
+      return render(env, chat, st, "This expandable cannot be reopened. (Expandables changed with Edit HTML can only be edited as HTML.)");
+    return apply(env, chat, st, (s) => {
+      const orig = s.blocks.splice(i, 1)[0];
+      s.container = JSON.parse(JSON.stringify(orig.c));
+      s.container.at = i;
+      s.container.orig = orig;
+    }, `Expandable "${blk.c.title}" is open. Add text, photos, files, etc. inside it, then tap ⬅️ Back to main message. It stays at position ${i + 1}.`);
+  }
   if (st.container || st.pending)
     return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel) or go back to the main message.");
   const back = [btn("⬅️ Back to builder", "h:back")];
@@ -665,6 +676,7 @@ async function onBlocks(env, chat, st, parts) {
   if (!b) return screen(env, chat, st, "That block no longer exists.", [back]);
   if (v === "s") {
     const kb = [];
+    if (b.t === "expand" && b.c) kb.push([btn("🔽 Open this expandable (add files/text/photos inside)", `b:o:${i}`)]);
     if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
     if (REPLACEABLE.includes(b.t)) kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
     kb.push([btn("⬆️ Move up", `b:u:${i}`), btn("⬇️ Move down", `b:d:${i}`)]);
@@ -1220,8 +1232,14 @@ async function onCallback(env, cb) {
     }
     if (v === "drop") {
       await dropMedia(env);
+      const o = st.container.orig;
+      const at = st.container.at;
       st.container = null;
       st.pending = null;
+      if (o && at != null) {
+        st.blocks.splice(Math.min(at, st.blocks.length), 0, o); // reopened one: discarding restores it as it was
+        return void (await render(env, chat, st, "Changes discarded, the expandable is back as it was."));
+      }
       return void (await render(env, chat, st, "Expandable removed."));
     }
     if (v === "close") {
@@ -1236,9 +1254,14 @@ async function onCallback(env, cb) {
         chat,
         st,
         (s) => {
+          const at = s.container.at;
+          delete s.container.at;
+          delete s.container.orig;
           const inner = s.container.blocks.map((b) => b.html);
           const media = s.container.blocks.flatMap((b) => b.media || []);
-          s.blocks.push({ t: "expand", html: detailsHtml(s.container, inner), media, c: JSON.parse(JSON.stringify(s.container)) });
+          const nb = { t: "expand", html: detailsHtml(s.container, inner), media, c: JSON.parse(JSON.stringify(s.container)) };
+          if (at != null) s.blocks.splice(Math.min(at, s.blocks.length), 0, nb);
+          else s.blocks.push(nb);
           s.container = null;
         },
         "Expandable added ✅ Back to the main message. Choose the next block."
