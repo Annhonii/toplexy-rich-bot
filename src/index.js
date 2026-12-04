@@ -651,6 +651,7 @@ const REPLACEABLE = ["doc", "text", "quote", "list", "table", "formula", "headin
 async function onBlocks(env, chat, st, parts) {
   const [, v, a] = parts;
   const i = Number(a);
+  if (v === "noop") return;
   if (st.container || st.pending)
     return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel) or go back to the main message.");
   const back = [btn("⬅️ Back to builder", "h:back")];
@@ -667,8 +668,30 @@ async function onBlocks(env, chat, st, parts) {
     if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
     if (REPLACEABLE.includes(b.t)) kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
     kb.push([btn("⬆️ Move up", `b:u:${i}`), btn("⬇️ Move down", `b:d:${i}`)]);
-    kb.push([btn("🗑 Delete", `b:x:${i}`)], [btn("⬅️ Blocks", "b:list")]);
+    kb.push([btn("🗑 Delete", `b:x:${i}`)]);
+    kb.push([btn("➕ Add a new block right after this one:", "b:noop")]);
+    kb.push(
+      [btn("📝 Text", `b:i:${i}:text`), btn("📋 List", `b:i:${i}:list`), btn("💬 Quote", `b:i:${i}:quote`)],
+      [btn("📊 Table", `b:i:${i}:table`), btn("➗ Formula", `b:i:${i}:formula`), btn("🔠 Heading", `b:i:${i}:heading`)],
+      [btn("🖼 Photo", `b:i:${i}:photo`), btn("🎞 Slideshow/Collage", `b:i:${i}:media`)],
+      [btn("➖ Divider", `b:i:${i}:divider`), btn("⬜ Space", `b:i:${i}:space`), btn("📎 File", `b:i:${i}:doc`)],
+      [btn("🧩 Raw HTML", `b:i:${i}:raw`)]
+    );
+    kb.push([btn("⬅️ Blocks", "b:list")]);
     return screen(env, chat, st, `Block ${i + 1} (${b.t})`, kb, payload({ ...freshState(), blocks: [b] }, false));
+  }
+  if (v === "i") {
+    const type = parts[3];
+    if (type === "divider" || type === "space") {
+      return apply(env, chat, st, (s) => {
+        s.blocks.splice(i + 1, 0, type === "divider" ? { t: "divider", html: "<hr/>" } : { t: "space", html: "<p>&nbsp;</p>" });
+      }, `${type === "divider" ? "Divider" : "Blank line"} added after block ${i + 1} ✅`);
+    }
+    if (!PROMPT[type]) return;
+    return apply(env, chat, st, (s) => {
+      startPending(s, type);
+      s.pending.insertAt = i + 1;
+    }, PROMPT[type]);
   }
   if (v === "e") {
     await tg(env, "sendMessage", { chat_id: chat, text: b.html });
@@ -1124,7 +1147,9 @@ async function onCallback(env, cb) {
       (s) => {
         const r = renderPending(s.pending);
         if (s.pending.type === "buttons") s.rows.push(...r.rows);
-        else if (s.pending.at != null && s.blocks[s.pending.at]) {
+        else if (s.pending.insertAt != null) {
+          s.blocks.splice(Math.min(s.pending.insertAt, s.blocks.length), 0, { t: s.pending.type, html: r.html, media: r.media });
+        } else if (s.pending.at != null && s.blocks[s.pending.at]) {
           const old = s.blocks[s.pending.at];
           s.blocks[s.pending.at] = {
             t: s.pending.keepMedia ? old.t : s.pending.type,
