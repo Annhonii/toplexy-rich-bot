@@ -404,6 +404,7 @@ const containerKb = (st) => [
   [btn("🎞 Slideshow/Collage", "m:media"), btn("🔠 Heading", "m:heading")],
   [btn("➖ Divider", "m:divider"), btn("⬜ Space", "m:space")],
   [btn("🧩 Raw HTML", "m:raw"), btn("📎 Document/File", "m:doc")],
+  [btn("🧱 Edit blocks inside", "b:list")],
   [btn(tick(st.container.open, "Open"), "c:open"), btn("⬅️ Back to main message", "c:close")],
   [btn("↩️ Undo", "u"), btn("🗑 Discard", "c:drop")],
 ];
@@ -663,20 +664,23 @@ async function onBlocks(env, chat, st, parts) {
       s.container.orig = orig;
     }, `Expandable "${blk.c.title}" is open. Add text, photos, files, etc. inside it, then tap ⬅️ Back to main message. It stays at position ${i + 1}.`);
   }
-  if (st.container || st.pending)
-    return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel) or go back to the main message.");
+  if (st.pending)
+    return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel).");
+  const inside = !!st.container; // editing blocks inside an open expandable
+  const arr = inside ? st.container.blocks : st.blocks;
+  const A = (s) => (s.container ? s.container.blocks : s.blocks);
   const back = [btn("⬅️ Back to builder", "h:back")];
   if (v === "list") {
-    if (!st.blocks.length) return screen(env, chat, st, "No blocks yet. Add something first.", [back]);
-    const kb = st.blocks.map((b, n) => [btn(`${n + 1}. ${b.t} • ${(stripTags(b.html) || "—").slice(0, 30)}`, `b:s:${n}`)]);
+    if (!arr.length) return screen(env, chat, st, "No blocks yet. Add something first.", [back]);
+    const kb = arr.map((b, n) => [btn(`${n + 1}. ${b.t} • ${(stripTags(b.html) || "—").slice(0, 30)}`, `b:s:${n}`)]);
     kb.push(back);
-    return screen(env, chat, st, "🧱 Pick a block to edit, move or delete:", kb);
+    return screen(env, chat, st, inside ? `🧱 Blocks inside "${st.container.title}": pick one to edit, move or delete:` : "🧱 Pick a block to edit, move or delete:", kb);
   }
-  const b = st.blocks[i];
+  const b = arr[i];
   if (!b) return screen(env, chat, st, "That block no longer exists.", [back]);
   if (v === "s") {
     const kb = [];
-    if (b.t === "expand" && b.c) kb.push([btn("🔽 Open this expandable (add files/text/photos inside)", `b:o:${i}`)]);
+    if (!inside && b.t === "expand" && b.c) kb.push([btn("🔽 Open this expandable (add files/text/photos inside)", `b:o:${i}`)]);
     if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
     if (REPLACEABLE.includes(b.t)) kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
     kb.push([btn("⬆️ Move up", `b:u:${i}`), btn("⬇️ Move down", `b:d:${i}`)]);
@@ -696,7 +700,7 @@ async function onBlocks(env, chat, st, parts) {
     const type = parts[3];
     if (type === "divider" || type === "space") {
       return apply(env, chat, st, (s) => {
-        s.blocks.splice(i + 1, 0, type === "divider" ? { t: "divider", html: "<hr/>" } : { t: "space", html: "<p>&nbsp;</p>" });
+        A(s).splice(i + 1, 0, type === "divider" ? { t: "divider", html: "<hr/>" } : { t: "space", html: "<p>&nbsp;</p>" });
       }, `${type === "divider" ? "Divider" : "Blank line"} added after block ${i + 1} ✅`);
     }
     if (!PROMPT[type]) return;
@@ -721,14 +725,15 @@ async function onBlocks(env, chat, st, parts) {
   }
   if (v === "u" || v === "d") {
     const j = v === "u" ? i - 1 : i + 1;
-    if (j < 0 || j >= st.blocks.length) return render(env, chat, st, "Can't move it further.");
+    if (j < 0 || j >= arr.length) return render(env, chat, st, "Can't move it further.");
     return apply(env, chat, st, (s) => {
-      [s.blocks[i], s.blocks[j]] = [s.blocks[j], s.blocks[i]];
+      const x = A(s);
+      [x[i], x[j]] = [x[j], x[i]];
     }, `Moved to position ${j + 1} ✅`);
   }
   if (v === "x") {
     return apply(env, chat, st, (s) => {
-      s.blocks.splice(i, 1);
+      A(s).splice(i, 1);
     }, `Block ${i + 1} deleted ✅`);
   }
 }
@@ -1225,10 +1230,12 @@ async function onCallback(env, cb) {
         const r = renderPending(s.pending);
         if (s.pending.type === "buttons") s.rows.push(...r.rows);
         else if (s.pending.insertAt != null) {
-          s.blocks.splice(Math.min(s.pending.insertAt, s.blocks.length), 0, { t: s.pending.type, html: r.html, media: r.media });
-        } else if (s.pending.at != null && s.blocks[s.pending.at]) {
-          const old = s.blocks[s.pending.at];
-          s.blocks[s.pending.at] = {
+          const X = s.container ? s.container.blocks : s.blocks;
+          X.splice(Math.min(s.pending.insertAt, X.length), 0, { t: s.pending.type, html: r.html, media: r.media });
+        } else if (s.pending.at != null && (s.container ? s.container.blocks : s.blocks)[s.pending.at]) {
+          const X = s.container ? s.container.blocks : s.blocks;
+          const old = X[s.pending.at];
+          X[s.pending.at] = {
             t: s.pending.keepMedia ? old.t : s.pending.type,
             html: r.html,
             media: s.pending.keepMedia ? old.media : r.media,
