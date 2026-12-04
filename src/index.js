@@ -384,7 +384,7 @@ const mainKb = (st) => [
   [btn("🖼 Photo/Banner", "m:banner"), btn("📝 Text", "m:text")],
   [btn("📋 List", "m:list"), btn("💬 Quote", "m:quote")],
   [btn("🔽 Expandable", "m:expand"), btn("📊 Table", "m:table")],
-  [btn("➗ Formula", "m:formula"), btn("🎞 Slideshow/Collage", "m:media")],
+  [btn("🎞 Slideshow/Collage", "m:media")],
   [btn("🔠 Heading", "m:heading"), btn("➖ Divider", "m:divider"), btn("⬜ Space", "m:space")],
   [btn("🧩 Raw HTML", "m:raw"), btn("📎 Document/File", "m:doc")],
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
@@ -400,7 +400,7 @@ const mainKb = (st) => [
 const containerKb = (st) => [
   [btn("📝 Text", "m:text"), btn("📋 List", "m:list")],
   [btn("💬 Quote", "m:quote"), btn("📊 Table", "m:table")],
-  [btn("➗ Formula", "m:formula"), btn("🖼 Photo", "m:photo")],
+  [btn("🖼 Photo", "m:photo")],
   [btn("🎞 Slideshow/Collage", "m:media"), btn("🔠 Heading", "m:heading")],
   [btn("➖ Divider", "m:divider"), btn("⬜ Space", "m:space")],
   [btn("🧩 Raw HTML", "m:raw"), btn("📎 Document/File", "m:doc")],
@@ -690,7 +690,7 @@ async function onBlocks(env, chat, st, parts) {
     kb.push([btn("➕ Add a new block right after this one:", "b:noop")]);
     kb.push(
       [btn("📝 Text", `b:i:${i}:text`), btn("📋 List", `b:i:${i}:list`), btn("💬 Quote", `b:i:${i}:quote`)],
-      [btn("📊 Table", `b:i:${i}:table`), btn("➗ Formula", `b:i:${i}:formula`), btn("🔠 Heading", `b:i:${i}:heading`)],
+      [btn("📊 Table", `b:i:${i}:table`), btn("🔠 Heading", `b:i:${i}:heading`)],
       [btn("🖼 Photo", `b:i:${i}:photo`), btn("🎞 Slideshow/Collage", `b:i:${i}:media`)],
       [btn("➖ Divider", `b:i:${i}:divider`), btn("⬜ Space", `b:i:${i}:space`), btn("📎 File", `b:i:${i}:doc`)],
       [btn("🧩 Raw HTML", `b:i:${i}:raw`)]
