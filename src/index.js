@@ -390,6 +390,7 @@ const mainKb = (st) => [
   [btn("🔘 Buttons", "m:buttons"), btn("🎯 Target", "m:target")],
   [btn("🧱 Edit blocks", "b:list"), btn("📜 History", "h:list")],
   ...(st && st.editing ? [[btn("❌ Stop editing", "h:x")]] : []),
+  ...(st && !st.blocks.length && !st.banner && !st.rows.length && !st.editing && !st.container ? [[btn("📑 Fixed format (guided)", "w:start")]] : []),
   ...(st && st.blocks.length && st.blocks[st.blocks.length - 1].c
     ? [[btn("🔽 Add more to the last expandable", "c:reopen")]]
     : []),
@@ -813,6 +814,129 @@ async function onButtons(env, chat, st, parts) {
     }, `Button "${bt.text}" deleted ✅`);
 }
 
+// ---------------------------------------------------------------- guided fixed format (wizard)
+
+const WIZ = [
+  { k: "banner", prompt: "🖼 Send the BANNER photo (or an image link)." },
+  { k: "title", prompt: "✍️ Send the TITLE.\nExample: crDroid 13.1 | Android 17" },
+  { k: "info", prompt: "📱 Send the DEVICE / DATE lines, one per line.\nExample:\nCMF Phone 1 • Tetris\nDate • 04/12/26" },
+  { k: "shots", prompt: "🖼 Send the SCREENSHOTS (photos or image links), then tap ✅ Done.\nThey go inside the 🖼 Screenshots expandable." },
+  { k: "changelog", prompt: "📝 Send the CHANGELOG, one line = one point.\nIt goes inside the 📝 Changelog expandable." },
+  { k: "notes", prompt: "💡 Send the NOTES, one line = one point.\nIt goes inside the 💡 Notes expandable." },
+  { k: "credits", prompt: "🤝 Send the CREDITS & TESTERS (text).\nIt goes inside the 🤝 Credits & Testers expandable." },
+  { k: "footer", prompt: "🔗 Send the FOOTER lines, one per line.\nExample:\n👨‍💻 Build by • @yourname\n💬 Chat • @yourchat\n🔔 Updates • @toplexyupdates" },
+  { k: "tags", prompt: "#️⃣ Send the HASHTAGS.\nExample: #CrDroid #Vanilla #Unofficial" },
+  { k: "buttons", prompt: "🔘 Send the BUTTONS, one line = one row:\nDownload | https://link ; Mirror | https://link2" },
+];
+
+const wizPrompt = (w) => `📑 Step ${w.i + 1}/${WIZ.length}\n${WIZ[w.i].prompt}\n\n(Skip = leave this part out.)`;
+
+function wizKb(w) {
+  const k = WIZ[w.i].k;
+  const rows = [];
+  if (k === "shots") rows.push([btn("✅ Done", "w:done")]);
+  rows.push([btn("⏭ Skip", "w:skip"), ...(w.i > 0 ? [btn("↩️ Back", "w:back")] : [])]);
+  rows.push([btn("⏹ Stop (keep what is done)", "w:x")]);
+  return rows;
+}
+
+const expandBlock = (title, inner) => {
+  const c = { title, open: false, blocks: inner };
+  return { t: "expand", html: detailsHtml(c, inner.map((b) => b.html)), media: inner.flatMap((b) => b.media || []), c: JSON.parse(JSON.stringify(c)) };
+};
+
+// builds banner/blocks/rows from the answers collected so far
+export function buildWiz(d) {
+  const T = (html, t = "text") => ({ t, html });
+  const head = [];
+  if (d.title) head.push(T(renderText(d.title, { b: true })));
+  if (d.info) head.push(T(renderText(d.info)));
+  const exps = [];
+  if (d.shots && d.shots.length) {
+    const r = renderPending({ type: "media", ready: true, data: { imgs: d.shots }, opts: { kind: d.shots.length > 1 ? "slideshow" : "photo" } });
+    exps.push(expandBlock("🖼 Screenshots", [{ t: "media", html: r.html, media: r.media }]));
+  }
+  const bullets = (text) => T(renderList(parseItems(text), "bullet"), "list");
+  if (d.changelog) exps.push(expandBlock("📝 Changelog", [bullets(d.changelog)]));
+  if (d.notes) exps.push(expandBlock("💡 Notes", [bullets(d.notes)]));
+  if (d.credits) exps.push(expandBlock("🤝 Credits & Testers", [T(renderText(d.credits))]));
+  const tail = [];
+  if (d.footer) tail.push(T(renderText(d.footer)));
+  if (d.tags) tail.push(T(renderText(d.tags)));
+  const blocks = [];
+  for (const g of [head, exps, tail]) {
+    if (!g.length) continue;
+    if (blocks.length) blocks.push({ t: "divider", html: "<hr/>" });
+    blocks.push(...g);
+  }
+  return { banner: d.banner || null, blocks, rows: d.buttons ? parseButtons(d.buttons) : [] };
+}
+
+function wizApply(st) {
+  Object.assign(st, buildWiz(st.wiz.d));
+}
+function wizNext(st) {
+  st.wiz.i++;
+  if (st.wiz.i >= WIZ.length) {
+    st.wiz = null;
+    st.doneNote = "Fixed format is ready ✅ Check the preview. You can still add or change blocks with the menu, then tap 🚀 Send.";
+  }
+}
+
+async function wizMessage(env, chat, st, msg, text) {
+  const k = WIZ[st.wiz.i].k;
+  if (k === "shots") {
+    if (msg.photo) {
+      await env.STATE.put(mediaKey(msg.message_id), JSON.stringify({ fid: msg.photo[msg.photo.length - 1].file_id }), { expirationTtl: 3600 });
+      return; // preview comes after ✅ Done
+    }
+    const urls = text.split("\n").map((l) => l.trim()).filter(isUrl);
+    if (!urls.length) return void (await render(env, chat, st, "Send photos or http... image links, then tap ✅ Done."));
+    let n = 0;
+    for (const url of urls) await env.STATE.put(mediaKey(msg.message_id, n++), JSON.stringify({ url }), { expirationTtl: 3600 });
+    return;
+  }
+  if (k === "banner") {
+    let banner = null;
+    if (msg.photo) banner = { fid: msg.photo[msg.photo.length - 1].file_id };
+    else if (isUrl(text)) banner = { url: text };
+    if (!banner) return void (await render(env, chat, st, "Send a photo or an image link for the banner (or tap ⏭ Skip)."));
+    return void (await apply(env, chat, st, (s) => { s.wiz.d.banner = banner; wizApply(s); wizNext(s); }, undefined));
+  }
+  if (msg.photo || !text) return void (await render(env, chat, st, "This step needs text. " + (k === "buttons" ? "" : "Send it, or tap ⏭ Skip.")));
+  if (k === "buttons" && !parseButtons(text).length)
+    return void (await render(env, chat, st, "Invalid format. Write it like this:\nName | https://link ; Name2 | https://link2"));
+  return void (await apply(env, chat, st, (s) => { s.wiz.d[k] = text; wizApply(s); wizNext(s); }, undefined));
+}
+
+async function onWiz(env, chat, st, v) {
+  if (v === "start") {
+    if (st.blocks.length || st.banner || st.rows.length || st.container || st.pending)
+      return render(env, chat, st, "The guided format can only be started on an empty post. Tap 🗑 Clear first.");
+    return apply(env, chat, st, (s) => { s.wiz = { i: 0, d: {} }; }, undefined);
+  }
+  if (!st.wiz) return render(env, chat, st, "The guided format is not active.");
+  if (v === "x") {
+    await dropMedia(env);
+    st.wiz = null;
+    return render(env, chat, st, "Guided format stopped. What is done stays in the post, continue with the menu.");
+  }
+  if (v === "back") return apply(env, chat, st, (s) => { s.wiz.i = Math.max(0, s.wiz.i - 1); delete s.wiz.d[WIZ[s.wiz.i].k]; wizApply(s); }, undefined);
+  if (v === "skip") {
+    await dropMedia(env);
+    return apply(env, chat, st, (s) => { wizApply(s); wizNext(s); }, undefined);
+  }
+  if (v === "done") {
+    if (WIZ[st.wiz.i].k !== "shots") return render(env, chat, st);
+    const items = await takeMedia(env);
+    return apply(env, chat, st, (s) => {
+      if (items.length) s.wiz.d.shots = items.slice(0, 50).map((it) => (it.fid ? { fid: it.fid, id: "m" + s.n++ } : { url: it.url }));
+      wizApply(s);
+      wizNext(s);
+    }, undefined);
+  }
+}
+
 // ---------------------------------------------------------------- render (preview + menu)
 
 function statusLine(env, st) {
@@ -826,6 +950,8 @@ function statusLine(env, st) {
 
 // Sends the preview + menu. If Telegram rejects the preview, returns the error text (and does not send the menu).
 async function render(env, chat, st, note) {
+  if (!note && st.doneNote) note = st.doneNote;
+  st.doneNote = null;
   for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
   st.ui = [];
 
@@ -841,6 +967,7 @@ async function render(env, chat, st, note) {
     kb = st.editing
       ? [[btn("✅ Update message", "yes")], [btn("📤 Send as new post", "ynew")], [btn("↩️ Back", "back")]]
       : [[btn("✅ Yes, send", "yes"), btn("↩️ Back", "back")]];
+  else if (st.wiz) kb = wizKb(st.wiz);
   else if (st.pending) kb = pendingKb(st.pending);
   else if (st.container) kb = containerKb(st);
   else kb = mainKb(st);
@@ -850,7 +977,7 @@ async function render(env, chat, st, note) {
     : pl
       ? "Choose the next block from the menu."
       : HELP;
-  const auto = st.pending ? pendingNote(st.pending) : null; // next question of the buttons flow
+  const auto = st.wiz ? wizPrompt(st.wiz) : st.pending ? pendingNote(st.pending) : null; // next question of the buttons flow
   const head = st.confirm
     ? st.editing
       ? `Update message #${st.editing.id} in ${st.editing.name}?`
@@ -1080,6 +1207,8 @@ async function onMessage(env, msg) {
     return void (await render(env, chat, st, cmd === "/start" ? HELP : undefined));
   }
 
+  if (st.wiz) return void (await wizMessage(env, chat, st, msg, text));
+
   // photo
   if (msg.photo) {
     const fid = msg.photo[msg.photo.length - 1].file_id;
@@ -1176,6 +1305,7 @@ async function onCallback(env, cb) {
 
   if (k === "h") return void (await onHistory(env, chat, st, parts));
   if (k === "r") return void (await onButtons(env, chat, st, parts));
+  if (k === "w") return void (await onWiz(env, chat, st, v));
   if (k === "b") return void (await onBlocks(env, chat, st, parts));
 
   if (k === "m") {
