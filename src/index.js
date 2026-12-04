@@ -733,6 +733,50 @@ async function onBlocks(env, chat, st, parts) {
   }
 }
 
+// ---------------------------------------------------------------- edit existing buttons
+
+async function onButtons(env, chat, st, parts) {
+  const [, v, a, b] = parts;
+  const i = Number(a);
+  const j = Number(b);
+  const back = [btn("⬅️ Back to builder", "h:back")];
+  if (st.container || st.pending)
+    return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel) or go back to the main message.");
+  const bt = st.rows[i] && st.rows[i][j];
+
+  if (v === "add") return apply(env, chat, st, (s) => startPending(s, "buttons"), PROMPT.buttons);
+  if (v === "clr") return apply(env, chat, st, (s) => void (s.rows = []), "All buttons removed.");
+  if (v === "list") {
+    if (!st.rows.length) return apply(env, chat, st, (s) => startPending(s, "buttons"), PROMPT.buttons);
+    const kb = st.rows.map((row, ri) => row.map((x, ci) => btn(`✏️ ${x.text}`.slice(0, 40), `r:s:${ri}:${ci}`)));
+    kb.push([btn("➕ Add new buttons", "r:add"), btn("🗑 Remove all", "r:clr")], back);
+    return screen(env, chat, st, "🔘 Tap a button to change its name or link, or delete it.\n(The layout of this keyboard is the same as in the post.)", kb);
+  }
+  if (!bt) return screen(env, chat, st, "That button no longer exists.", [[btn("⬅️ Buttons", "r:list")]]);
+  if (v === "s")
+    return screen(env, chat, st, `Button: ${bt.text}\nLink: ${bt.url}`, [
+      [btn("✏️ Change name", `r:n:${i}:${j}`), btn("🔗 Change link", `r:l:${i}:${j}`)],
+      [btn("🗑 Delete this button", `r:d:${i}:${j}`)],
+      [btn("⬅️ Buttons", "r:list")],
+    ]);
+  if (v === "n" || v === "l")
+    return apply(
+      env,
+      chat,
+      st,
+      (s) => {
+        s.pending = { type: "bedit", step: "bedit", ready: false, data: { i, j, field: v === "n" ? "name" : "link" }, opts: {} };
+        s.confirm = false;
+      },
+      v === "n" ? `Send the new NAME for "${bt.text}".` : `Send the new LINK for "${bt.text}" (https://...). Current: ${bt.url}`
+    );
+  if (v === "d")
+    return apply(env, chat, st, (s) => {
+      s.rows[i].splice(j, 1);
+      if (!s.rows[i].length) s.rows.splice(i, 1);
+    }, `Button "${bt.text}" deleted ✅`);
+}
+
 // ---------------------------------------------------------------- render (preview + menu)
 
 function statusLine(env, st) {
@@ -816,6 +860,25 @@ function consumeText(st, text) {
   const p = st.pending;
   const d = p.data;
 
+  if (p.type === "bedit") {
+    const row = st.rows[d.i];
+    const b = row && row[d.j];
+    if (!b) {
+      st.pending = null;
+      return "That button no longer exists.";
+    }
+    if (d.field === "name") {
+      const name = text.split("\n")[0].trim();
+      if (!name) return "The name is empty.";
+      b.text = name.slice(0, 64);
+    } else {
+      const url = text.split("\n")[0].trim();
+      if (!/^(https?:\/\/|tg:\/\/|mailto:)\S+$/i.test(url)) return "Invalid link. Send a link starting with https://...";
+      b.url = url;
+    }
+    st.pending = null;
+    return null;
+  }
   if (p.step === "link") {
     if (!/^(https?:\/\/|tg:\/\/|mailto:)\S+$/i.test(text)) return "Invalid link. Send a link starting with https://...";
     p.opts.link = text;
@@ -1076,11 +1139,13 @@ async function onCallback(env, cb) {
   const [k, v, w] = parts;
 
   if (k === "h") return void (await onHistory(env, chat, st, parts));
+  if (k === "r") return void (await onButtons(env, chat, st, parts));
   if (k === "b") return void (await onBlocks(env, chat, st, parts));
 
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
       return void (await render(env, chat, st, "This option is not available inside an expandable. First tap ⬅️ Back to main message."));
+    if (v === "buttons" && !st.container && !st.pending && st.rows.length) return void (await onButtons(env, chat, st, ["r", "list"]));
     if (v === "space") {
       return void (await apply(
         env,
