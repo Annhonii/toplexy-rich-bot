@@ -599,7 +599,7 @@ async function onHistory(env, chat, st, parts) {
     if (!ids.length)
       return screen(env, chat, st, "📜 History is empty. Messages sent from now on will be tracked here.", [back]);
     const kb = ids.map((i) => [btn(`${h.counts[i].name} — ${h.counts[i].count} msg`, `h:c:${i}:0`)]);
-    kb.push(back);
+    kb.push([btn("🗑 Clear all history", "h:cl:all")], back);
     return screen(env, chat, st, `📜 History\nTotal messages sent: ${total}\n\nPick a chat/channel:`, kb);
   }
   if (v === "c") {
@@ -613,7 +613,7 @@ async function onHistory(env, chat, st, parts) {
     if (page > 0) nav.push(btn("◀️ Prev", `h:c:${a}:${page - 1}`));
     if ((page + 1) * PS < items.length) nav.push(btn("Next ▶️", `h:c:${a}:${page + 1}`));
     if (nav.length) kb.push(nav);
-    kb.push([btn("⬅️ Chats", "h:list")]);
+    kb.push([btn("🗑 Clear this chat's history", `h:cl:${a}`)], [btn("⬅️ Chats", "h:list")]);
     return screen(
       env,
       chat,
@@ -621,6 +621,27 @@ async function onHistory(env, chat, st, parts) {
       `📜 ${info ? info.name : a}\nTotal sent: ${info ? info.count : 0}\n(Last ${HIST_MAX} messages are kept for editing; showing ${items.length}.)\n\nTap a message to open it:`,
       kb
     );
+  }
+  if (v === "cl") {
+    const label = a === "all" ? "ALL chats" : (h.counts[a] || {}).name || a;
+    return screen(
+      env,
+      chat,
+      st,
+      `Clear the history of ${label}?\nThe counts and the saved messages (for editing) will be deleted. Posts already in the channel stay as they are.`,
+      [[btn("✅ Yes, clear", `h:cy:${a}`), btn("↩️ No", a === "all" ? "h:list" : `h:c:${a}:0`)]]
+    );
+  }
+  if (v === "cy") {
+    if (a === "all") {
+      h.counts = {};
+      h.items = [];
+    } else {
+      delete h.counts[a];
+      h.items = h.items.filter((x) => x.chat_id !== a);
+    }
+    await env.STATE.put("history", JSON.stringify(h));
+    return screen(env, chat, st, "🧹 History cleared.", [[btn("📜 History", "h:list")], back]);
   }
   if (v === "m") {
     const it = h.items.find((x) => x.id === Number(a));
