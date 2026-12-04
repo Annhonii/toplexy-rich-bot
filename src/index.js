@@ -995,6 +995,18 @@ function ytMsg(p) {
   };
 }
 
+// Shorts check: the feed link may already say /shorts/; otherwise ask YouTube (a Short answers 200, a normal video redirects)
+async function isShort(p) {
+  if (/\/shorts\//.test(p.url)) return true;
+  try {
+    const r = await fetch(`https://www.youtube.com/shorts/${p.id}`, { method: "HEAD", redirect: "manual", headers: YUA });
+    return r.status === 200;
+  } catch {
+    return false;
+  }
+}
+const ytMode = (w) => w.mode || (w.noShorts ? "video" : "all");
+
 async function runYtWatch(env, w, force) {
   const now = Date.now();
   if (!force && w.last && now - w.last < (w.every || 3) * 3600e3 - 5 * 60e3) return null;
@@ -1007,7 +1019,16 @@ async function runYtWatch(env, w, force) {
   w.err = null;
   if (res.name) w.name = res.name;
   const seen = new Set(w.seen || []);
-  const fresh = res.posts.filter((p) => !seen.has(p.id) && !(w.noShorts && p.short));
+  let fresh = res.posts.filter((p) => !seen.has(p.id));
+  const mode = ytMode(w);
+  if (mode !== "all") {
+    const keep = [];
+    for (const p of fresh.slice(0, 20)) {
+      const sh = await isShort(p);
+      if ((mode === "shorts") === sh) keep.push(p);
+    }
+    fresh = keep;
+  }
   let toSend;
   if (!w.init) {
     w.init = true;
@@ -1049,7 +1070,7 @@ async function runYt(env, force = false, only = null) {
 async function ytCommand(env, msg, cmdText) {
   const [cmd0, ...args] = cmdText.split(/\s+/);
   const cmd = cmd0.split("@")[0].toLowerCase();
-  if (!["/yt", "/ytset", "/ytlist", "/ytdel", "/ytnow", "/ytshorts"].includes(cmd)) return false;
+  if (!["/yt", "/ytset", "/ytlist", "/ytdel", "/ytnow", "/ytmode"].includes(cmd)) return false;
   const chat = msg.chat.id;
   const thread = msg.message_thread_id;
   const reply = (text) => tg(env, "sendMessage", { chat_id: chat, text, ...(thread ? { message_thread_id: thread } : {}) });
@@ -1058,29 +1079,30 @@ async function ytCommand(env, msg, cmdText) {
   if (cmd === "/yt" || cmd === "/ytset") {
     // /yt <channel> [3h] [shorts|noshorts]   (send it inside the topic where the videos should go)
     let every = 3;
-    let noShorts = false;
+    let mode = "all";
     const rest = [];
     for (const a of args) {
       const t = a.toLowerCase();
       if (/^\d+h?$/.test(t)) every = Math.min(Math.max(parseInt(t, 10), 1), 48);
-      else if (["shorts", "short"].includes(t)) noShorts = false;
-      else if (["noshorts", "noshort", "skipshorts", "-shorts"].includes(t)) noShorts = true;
+      else if (["shorts", "short"].includes(t)) mode = "shorts";
+      else if (["video", "videos", "vid"].includes(t)) mode = "video";
+      else if (["all", "both"].includes(t)) mode = "all";
       else rest.push(a);
     }
     const res = await resolveYt(rest.join(" "));
     if (res.error) {
       await reply(
-        `${res.error}\n\nUsage (send INSIDE the topic):\n/yt <@handle | channel link | UC... id | playlist link> [hours] [shorts|noshorts]\n\nExamples:\n/yt @mememandir 3h shorts\n/yt @mememandir 6h noshorts`
+        `${res.error}\n\nUsage (send INSIDE the topic):\n/yt <@handle | channel link | UC... id | playlist link> [hours] [shorts|video]\n(no type given = both videos and shorts)\n\nExamples:\n/yt @mememandir 3h shorts\n/yt @mememandir 6h video\n/yt @mememandir 3h`
       );
       return true;
     }
     const old = y.watches.find((w) => w.id === res.id);
     y.watches = y.watches.filter((w) => w.id !== res.id);
-    const w = { id: res.id, feed: res.feed, chat_id: chat, thread_id: thread || null, every, noShorts, seen: old ? old.seen : [], init: old ? old.init : false, name: old ? old.name : undefined };
+    const w = { id: res.id, feed: res.feed, chat_id: chat, thread_id: thread || null, every, mode, seen: old ? old.seen : [], init: old ? old.init : false, name: old ? old.name : undefined };
     y.watches.push(w);
     await putYt(env, y);
     await reply(
-      `✅ ${old ? "Updated" : "Watching"}: ${res.id}\n• every ${every}h\n• Shorts: ${noShorts ? "skipped" : "included"}\n• videos go to this ${thread ? "topic" : "chat"} (title + link)\nChecking now…`
+      `✅ ${old ? "Updated" : "Watching"}: ${res.id}\n• every ${every}h\n• type: ${mode === "shorts" ? "only Shorts" : mode === "video" ? "only videos (no Shorts)" : "videos + Shorts"}\n• videos go to this ${thread ? "topic" : "chat"} (title + link)\nChecking now…`
     );
     const out = await runYt(env, true, res.id);
     await reply(out.join("\n") || "Done.");
@@ -1094,7 +1116,7 @@ async function ytCommand(env, msg, cmdText) {
     await reply(
       y.watches.length
         ? y.watches
-            .map((w) => `${w.name || "?"} (${w.id}) • every ${w.every}h • ${w.noShorts ? "no shorts" : "shorts ok"} • chat ${w.chat_id}${w.thread_id ? " topic " + w.thread_id : ""}${w.err ? "\n  ⚠️ " + w.err : ""}`)
+            .map((w) => `${w.name || "?"} (${w.id}) • every ${w.every}h • ${ytMode(w) === "shorts" ? "only shorts" : ytMode(w) === "video" ? "only videos" : "videos + shorts"} • chat ${w.chat_id}${w.thread_id ? " topic " + w.thread_id : ""}${w.err ? "\n  ⚠️ " + w.err : ""}`)
             .join("\n")
         : "No YouTube channel is being watched. Use /ytset inside a topic."
     );
@@ -1108,13 +1130,13 @@ async function ytCommand(env, msg, cmdText) {
     await reply(`Removed ${w.name || w.id}.`);
     return true;
   }
-  if (cmd === "/ytshorts") {
-    const on = (args[args.length - 1] || "").toLowerCase();
+  if (cmd === "/ytmode") {
+    const m = (args[args.length - 1] || "").toLowerCase().replace(/^videos$/, "video");
     const w = find(args.slice(0, -1).join(" "));
-    if (!w || !["on", "off"].includes(on)) return void (await reply("Usage: /ytshorts <channel name or ID> on|off\n(off = Shorts are skipped)")), true;
-    w.noShorts = on === "off";
+    if (!w || !["all", "shorts", "video"].includes(m)) return void (await reply("Usage: /ytmode <channel name or ID> all|shorts|video")), true;
+    w.mode = m;
     await putYt(env, y);
-    await reply(`Shorts for ${w.name || w.id}: ${on}.`);
+    await reply(`${w.name || w.id}: ${m === "all" ? "videos + Shorts" : m === "shorts" ? "only Shorts" : "only videos"}.`);
     return true;
   }
   const out = await runYt(env, true); // /ytnow
