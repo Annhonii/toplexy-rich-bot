@@ -668,6 +668,43 @@ async function onHistory(env, chat, st, parts) {
   }
 }
 
+// ---------------------------------------------------------------- re-edit the original text of a block
+
+const EDITABLE = ["text", "quote", "heading", "list", "table", "formula", "raw"];
+const srcOf = (p) => (EDITABLE.includes(p.type) ? JSON.parse(JSON.stringify({ type: p.type, data: p.data, opts: p.opts })) : undefined);
+const unHtml = (h) =>
+  String(h || "").replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+
+// blocks made before the source was saved: rebuild what we can from the html (formatting is not recovered)
+function deriveSrc(b) {
+  if (b.src) return b.src;
+  const h = b.html || "";
+  if (b.t === "list") {
+    const items = [...h.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => ({ text: unHtml(m[1]), checked: /<input[^>]*\schecked/.test(m[1]) })).filter((i) => i.text);
+    if (!items.length) return null;
+    const kind = /^<ol/.test(h) ? "number" : /<input/.test(h) ? "check" : "bullet";
+    return { type: "list", data: { items }, opts: { ...DEFAULT_OPTS.list, kind } };
+  }
+  if (b.t === "text" || b.t === "quote") {
+    const t = unHtml(h.replace(/<br\/?>/g, "\n").replace(/<\/p>\s*<p>/g, "\n\n")).trim();
+    return t ? { type: b.t, data: { text: t }, opts: { ...DEFAULT_OPTS[b.t] } } : null;
+  }
+  if (b.t === "heading") {
+    const m = h.match(/^<h([1-6])>/);
+    const t = unHtml(h).trim();
+    return t ? { type: "heading", data: { text: t }, opts: { ...DEFAULT_OPTS.heading, level: m ? Number(m[1]) : 0 } } : null;
+  }
+  return null;
+}
+const srcText = (sr) => {
+  const d = sr.data;
+  if (sr.type === "list") return d.items.map((i) => (sr.opts.kind === "check" ? (i.checked ? "[x] " : "[ ] ") : "") + i.text).join("\n");
+  if (sr.type === "table") return d.rows.map((r) => r.join(" | ")).join("\n");
+  if (sr.type === "formula") return d.tex;
+  if (sr.type === "raw") return d.html;
+  return d.text;
+};
+
 // ---------------------------------------------------------------- edit existing blocks
 
 const REPLACEABLE = ["doc", "text", "quote", "list", "table", "formula", "heading", "raw"];
@@ -702,6 +739,7 @@ async function onBlocks(env, chat, st, parts) {
   if (!b) return screen(env, chat, st, "That block no longer exists.", [back]);
   if (v === "s") {
     const kb = [];
+    if (EDITABLE.includes(b.t) && deriveSrc(b)) kb.push([btn("✏️ Edit text (your text + format are kept)", `b:w:${i}`)]);
     if (!inside && b.t === "expand" && b.c) kb.push([btn("🔽 Open this expandable (add files/text/photos inside)", `b:o:${i}`)]);
     if (!inside && b.t === "expand" && b.c) kb.push([btn(tick(b.c.open, "📖 Opened by default"), `b:t:${i}`)]);
     if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
@@ -739,6 +777,20 @@ async function onBlocks(env, chat, st, parts) {
       startPending(s, type);
       s.pending.insertAt = i + 1;
     }, PROMPT[type]);
+  }
+  if (v === "w") {
+    const sr = deriveSrc(b);
+    if (!sr) return screen(env, chat, st, "This block cannot be edited as text. Use ✏️ Edit HTML.", [[btn("⬅️ Blocks", "b:list")]]);
+    const txt = srcText(sr);
+    await tg(env, "sendMessage", { chat_id: chat, text: `<code>${esc(txt).slice(0, 3900)}</code>`, parse_mode: "HTML" });
+    return apply(env, chat, st, (s) => {
+      startPending(s, sr.type);
+      s.pending.data = JSON.parse(JSON.stringify(sr.data));
+      s.pending.opts = JSON.parse(JSON.stringify(sr.opts));
+      s.pending.ready = true;
+      s.pending.step = "ready";
+      s.pending.at = i;
+    }, "✏️ The current text is sent above (tap it to copy). Send the corrected text, or just change the format below. Then tap ✅ Add to save.");
   }
   if (v === "e") {
     await tg(env, "sendMessage", { chat_id: chat, text: b.html });
@@ -1262,7 +1314,7 @@ async function onCallback(env, cb) {
         if (s.pending.type === "buttons") s.rows.push(...r.rows);
         else if (s.pending.insertAt != null) {
           const X = s.container ? s.container.blocks : s.blocks;
-          X.splice(Math.min(s.pending.insertAt, X.length), 0, { t: s.pending.type, html: r.html, media: r.media });
+          X.splice(Math.min(s.pending.insertAt, X.length), 0, { t: s.pending.type, html: r.html, media: r.media, src: srcOf(s.pending) });
         } else if (s.pending.at != null && (s.container ? s.container.blocks : s.blocks)[s.pending.at]) {
           const X = s.container ? s.container.blocks : s.blocks;
           const old = X[s.pending.at];
@@ -1270,8 +1322,9 @@ async function onCallback(env, cb) {
             t: s.pending.keepMedia ? old.t : s.pending.type,
             html: r.html,
             media: s.pending.keepMedia ? old.media : r.media,
+            ...(s.pending.keepMedia ? {} : { src: srcOf(s.pending) }),
           };
-        } else (s.container ? s.container.blocks : s.blocks).push({ t: s.pending.type, html: r.html, media: r.media });
+        } else (s.container ? s.container.blocks : s.blocks).push({ t: s.pending.type, html: r.html, media: r.media, src: srcOf(s.pending) });
         s.pending = null;
       },
       "Added ✅ Choose the next block from the menu."
