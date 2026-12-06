@@ -549,24 +549,27 @@ const previewOf = (st) => {
 const fmtTime = (ts) =>
   new Date(ts).toLocaleString("en-GB", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
 
-async function recordSent(env, st, res, target) {
+const who = (u) => (u ? u.first_name || (u.username ? "@" + u.username : String(u.id)) : "");
+
+async function recordSent(env, st, res, target, by = "") {
   const chat = res.chat || {};
   const cid = String(chat.id ?? target);
   const name = chat.title || (chat.username ? "@" + chat.username : String(target));
   const h = await getHist(env);
   h.seq += 1;
   h.counts[cid] = { name, count: ((h.counts[cid] || {}).count || 0) + 1 };
-  h.items.unshift({ id: h.seq, chat_id: cid, message_id: res.message_id, name, ts: Date.now(), preview: previewOf(st), snap: snapOf(st) });
+  h.items.unshift({ id: h.seq, chat_id: cid, message_id: res.message_id, name, ts: Date.now(), by, preview: previewOf(st), snap: snapOf(st) });
   h.items = h.items.slice(0, HIST_MAX);
   await env.STATE.put("history", JSON.stringify(h));
 }
-async function recordEdited(env, id, st) {
+async function recordEdited(env, id, st, by = "") {
   const h = await getHist(env);
   const it = h.items.find((x) => x.id === id);
   if (it) {
     it.snap = snapOf(st);
     it.preview = previewOf(st);
     it.edited = Date.now();
+    it.editedBy = by;
     await env.STATE.put("history", JSON.stringify(h));
   }
 }
@@ -609,7 +612,7 @@ async function onHistory(env, chat, st, parts) {
     const items = h.items.filter((x) => x.chat_id === a);
     const PS = 5;
     const slice = items.slice(page * PS, page * PS + PS);
-    const kb = slice.map((x) => [btn(`#${x.id} • ${fmtTime(x.ts)} • ${x.preview}`, `h:m:${x.id}`)]);
+    const kb = slice.map((x) => [btn(`#${x.id} • ${fmtTime(x.ts)} • ${x.by ? x.by.slice(0, 10) + " • " : ""}${x.preview}`, `h:m:${x.id}`)]);
     const nav = [];
     if (page > 0) nav.push(btn("◀️ Prev", `h:c:${a}:${page - 1}`));
     if ((page + 1) * PS < items.length) nav.push(btn("Next ▶️", `h:c:${a}:${page + 1}`));
@@ -652,7 +655,7 @@ async function onHistory(env, chat, st, parts) {
       env,
       chat,
       st,
-      `Message #${it.id} in ${it.name}\nSent: ${fmtTime(it.ts)}${it.edited ? `\nEdited: ${fmtTime(it.edited)}` : ""}`,
+      `Message #${it.id} in ${it.name}\nSent: ${fmtTime(it.ts)}${it.by ? ` by ${it.by}` : ""}${it.edited ? `\nEdited: ${fmtTime(it.edited)}${it.editedBy ? ` by ${it.editedBy}` : ""}` : ""}`,
       [[btn("✏️ Edit this message", `h:e:${it.id}`)], [btn("⬅️ Back", `h:c:${it.chat_id}:0`)]],
       payload(tmp, false)
     );
@@ -1137,6 +1140,22 @@ async function onMessage(env, msg) {
   }
   if (!isOwner(env, msg.from?.id)) return; // private bot
   const chat = msg.chat.id;
+  // team workspace: once a group is set with /sethome, the builder works only there
+  if (c0 === "/sethome" || c0 === "/unsethome") {
+    const say2 = (text) => tg(env, "sendMessage", { chat_id: chat, ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}), text });
+    if (c0 === "/unsethome") {
+      await env.STATE.delete("homechat");
+      return void (await say2("Team workspace removed. The builder works in every chat again."));
+    }
+    if (msg.chat.type === "private") return void (await say2("Send /sethome inside your team group."));
+    await env.STATE.put("homechat", String(chat));
+    return void (await say2("✅ This group is now the team workspace. The builder works only here (private chats are switched off). Start with /new. Use /unsethome to undo."));
+  }
+  const homeChat = await env.STATE.get("homechat");
+  if (homeChat && String(chat) !== homeChat) {
+    if (msg.chat.type === "private") await tg(env, "sendMessage", { chat_id: chat, text: "This bot is used from the team group. Open the group and send /new there." });
+    return;
+  }
   const isPrivate = msg.chat.type === "private";
   const thread = msg.message_thread_id || null;
   const text = (msg.text || "").trim();
@@ -1258,6 +1277,11 @@ async function onMessage(env, msg) {
 async function onCallback(env, cb) {
   if (!isOwner(env, cb.from?.id)) return;
   const chat = cb.message.chat.id;
+  const homeChat = await env.STATE.get("homechat");
+  if (homeChat && String(chat) !== homeChat) {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: "Use the team group." });
+    return;
+  }
   await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
   st.home = cb.message.chat.type === "private" ? null : { chat, thread: cb.message.message_thread_id || null };
@@ -1485,7 +1509,7 @@ async function onCallback(env, cb) {
       const r = await tg(env, "editMessageText", { chat_id: ed.chat_id, message_id: ed.message_id, ...pl });
       const same = !r.ok && /not modified/i.test(r.description || "");
       if (r.ok || same) {
-        await recordEdited(env, ed.id, st);
+        await recordEdited(env, ed.id, st, who(cb.from));
         const f = freshState(st.target, st.home);
         f.ui = st.ui;
         return void (await render(env, chat, f, same ? `ℹ️ Nothing changed in #${ed.id}.` : `✅ Message #${ed.id} updated in ${ed.name}`));
@@ -1499,7 +1523,7 @@ async function onCallback(env, cb) {
     const r = await tg(env, "sendRichMessage", { chat_id: target, ...pl });
     if (r.ok) {
       try {
-        await recordSent(env, st, r.result || {}, target);
+        await recordSent(env, st, r.result || {}, target, who(cb.from));
       } catch (e) {
         console.log("history error", String(e));
       }
