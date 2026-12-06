@@ -485,7 +485,7 @@ async function tg(env, method, params) {
 
 const channel = (env) => env.CHANNEL || "@toplexyupdates";
 
-const freshState = (target = null) => ({
+const freshState = (target = null, home = null) => ({
   v: 2,
   banner: null,
   blocks: [],
@@ -497,6 +497,7 @@ const freshState = (target = null) => ({
   confirm: false,
   container: null,
   editing: null,
+  home, // null = private chat; {chat, thread} = the builder runs inside a group (topic)
 });
 
 async function getState(env) {
@@ -575,10 +576,10 @@ async function screen(env, chat, st, text, kb, previewPl) {
   for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
   st.ui = [];
   if (previewPl) {
-    const r = await tg(env, "sendRichMessage", { chat_id: chat, ...previewPl });
+    const r = await tg(env, "sendRichMessage", { chat_id: chat, ...th(st), ...previewPl });
     if (r.ok && r.result?.message_id) st.ui.push(r.result.message_id);
   }
-  const m = await tg(env, "sendMessage", { chat_id: chat, text, reply_markup: { inline_keyboard: kb } });
+  const m = await tg(env, "sendMessage", { chat_id: chat, ...th(st), text, reply_markup: { inline_keyboard: kb } });
   if (m.result?.message_id) st.ui.push(m.result.message_id);
   await setState(env, st);
 }
@@ -588,7 +589,7 @@ async function onHistory(env, chat, st, parts) {
   const h = await getHist(env);
   const back = [btn("⬅️ Back to builder", "h:back")];
   if (v === "x") {
-    const f = freshState(st.target);
+    const f = freshState(st.target, st.home);
     f.ui = st.ui;
     return render(env, chat, f, "Stopped editing. Draft cleared.");
   }
@@ -660,7 +661,7 @@ async function onHistory(env, chat, st, parts) {
     const it = h.items.find((x) => x.id === Number(a));
     if (!it) return screen(env, chat, st, "That message is no longer in history.", [[btn("⬅️ Chats", "h:list")]]);
     await dropMedia(env);
-    const f = freshState(st.target);
+    const f = freshState(st.target, st.home);
     Object.assign(f, JSON.parse(JSON.stringify(it.snap)));
     f.ui = st.ui;
     f.editing = { id: it.id, chat_id: it.chat_id, message_id: it.message_id, name: it.name };
@@ -782,7 +783,7 @@ async function onBlocks(env, chat, st, parts) {
     const sr = deriveSrc(b);
     if (!sr) return screen(env, chat, st, "This block cannot be edited as text. Use ✏️ Edit HTML.", [[btn("⬅️ Blocks", "b:list")]]);
     const txt = srcText(sr);
-    await tg(env, "sendMessage", { chat_id: chat, text: `<code>${esc(txt).slice(0, 3900)}</code>`, parse_mode: "HTML" });
+    await tg(env, "sendMessage", { chat_id: chat, ...th(st), text: `<code>${esc(txt).slice(0, 3900)}</code>`, parse_mode: "HTML" });
     return apply(env, chat, st, (s) => {
       startPending(s, sr.type);
       s.pending.data = JSON.parse(JSON.stringify(sr.data));
@@ -793,7 +794,7 @@ async function onBlocks(env, chat, st, parts) {
     }, "✏️ The current text is sent above (tap it to copy). Send the corrected text, or just change the format below. Then tap ✅ Add to save.");
   }
   if (v === "e") {
-    await tg(env, "sendMessage", { chat_id: chat, text: b.html });
+    await tg(env, "sendMessage", { chat_id: chat, ...th(st), text: b.html });
     return apply(env, chat, st, (s) => {
       startPending(s, "raw");
       s.pending.at = i;
@@ -877,13 +878,15 @@ function statusLine(env, st) {
 }
 
 // Sends the preview + menu. If Telegram rejects the preview, returns the error text (and does not send the menu).
+const th = (st) => (st && st.home && st.home.thread ? { message_thread_id: st.home.thread } : {});
+
 async function render(env, chat, st, note) {
   for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
   st.ui = [];
 
   const pl = payload(st, true);
   if (pl) {
-    const r = await tg(env, "sendRichMessage", { chat_id: chat, ...pl });
+    const r = await tg(env, "sendRichMessage", { chat_id: chat, ...th(st), ...pl });
     if (!r.ok) return r.description || "unknown error";
     if (r.result?.message_id) st.ui.push(r.result.message_id);
   }
@@ -910,6 +913,7 @@ async function render(env, chat, st, note) {
     : note || auto || idle;
   const m = await tg(env, "sendMessage", {
     chat_id: chat,
+    ...th(st),
     text: `${head}\n\n${statusLine(env, st)}`,
     reply_markup: { inline_keyboard: kb },
   });
@@ -1107,19 +1111,27 @@ const isOwner = (env, id) =>
 
 async function onMessage(env, msg) {
   if (!isOwner(env, msg.from?.id)) return; // private bot
-  if (msg.chat.type !== "private") return; // builder works only in private chat
   const chat = msg.chat.id;
+  const isPrivate = msg.chat.type === "private";
+  const thread = msg.message_thread_id || null;
   const text = (msg.text || "").trim();
   const caption = (msg.caption || "").trim();
   const st = await getState(env);
   const p = st.pending;
+  if (!isPrivate) {
+    // In a group the builder starts with /new (or /post) and then only listens while it waits for your input
+    const c = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+    const atHome = st.home && st.home.chat === chat && (st.home.thread || null) === thread;
+    if (!(c === "/new" || c === "/post" || (atHome && p))) return;
+    if (c === "/new" || c === "/post") st.home = { chat, thread };
+  } else st.home = null;
 
   // commands
   if (text.startsWith("/")) {
     const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
-    if (cmd === "/new") {
+    if (cmd === "/new" || cmd === "/post") {
       await dropMedia(env);
-      const f = freshState(st.target);
+      const f = freshState(st.target, st.home);
       f.ui = st.ui;
       return void (await render(env, chat, f, "New post started. Choose a block from the menu."));
     }
@@ -1223,6 +1235,7 @@ async function onCallback(env, cb) {
   const chat = cb.message.chat.id;
   await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
+  st.home = cb.message.chat.type === "private" ? null : { chat, thread: cb.message.message_thread_id || null };
   const parts = (cb.data || "").split(":");
   const [k, v, w] = parts;
 
@@ -1359,7 +1372,7 @@ async function onCallback(env, cb) {
 
   if (k === "clr") {
     await dropMedia(env);
-    const f = freshState(st.target);
+    const f = freshState(st.target, st.home);
     f.ui = st.ui;
     f.editing = st.editing || null;
     return void (await render(env, chat, f, "Everything cleared."));
@@ -1448,7 +1461,7 @@ async function onCallback(env, cb) {
       const same = !r.ok && /not modified/i.test(r.description || "");
       if (r.ok || same) {
         await recordEdited(env, ed.id, st);
-        const f = freshState(st.target);
+        const f = freshState(st.target, st.home);
         f.ui = st.ui;
         return void (await render(env, chat, f, same ? `ℹ️ Nothing changed in #${ed.id}.` : `✅ Message #${ed.id} updated in ${ed.name}`));
       }
@@ -1465,7 +1478,7 @@ async function onCallback(env, cb) {
       } catch (e) {
         console.log("history error", String(e));
       }
-      const f = freshState(st.target);
+      const f = freshState(st.target, st.home);
       f.ui = st.ui;
       return void (await render(env, chat, f, `✅ Posted: ${target}`));
     }
