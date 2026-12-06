@@ -1522,8 +1522,28 @@ async function onCallback(env, cb) {
   }
 }
 
+const COMMANDS = [
+  { command: "new", description: "Start a new post" },
+  { command: "post", description: "Start a new post (same as /new)" },
+  { command: "cancel", description: "Cancel the current step" },
+  { command: "id", description: "Show your id, chat id and topic id" },
+  { command: "start", description: "Help" },
+];
+const CMD_FLAG = "cmds_v1";
+// shows the "/" command list in private chats and in groups
+async function setCommands(env) {
+  const out = [];
+  for (const scope of [{ type: "default" }, { type: "all_private_chats" }, { type: "all_group_chats" }])
+    out.push(await tg(env, "setMyCommands", { commands: COMMANDS, scope }));
+  return out;
+}
+
 async function handle(env, update) {
   try {
+    if ((await env.STATE.get(CMD_FLAG)) !== "1") {
+      const r = await setCommands(env);
+      if (r.every((x) => x.ok)) await env.STATE.put(CMD_FLAG, "1");
+    }
     if (update.message) await onMessage(env, update.message);
     else if (update.callback_query) await onCallback(env, update.callback_query);
   } catch (e) {
@@ -1542,6 +1562,8 @@ export default {
     if (req.method === "GET" && url.pathname === "/setup") {
       const key = (url.searchParams.get("key") || "").trim();
       if (!secret || key !== secret) return new Response("forbidden", { status: 403 });
+      await setCommands(env);
+      await env.STATE.delete(CMD_FLAG);
       const r = await tg(env, "setWebhook", {
         url: url.origin + "/webhook",
         secret_token: secret,
