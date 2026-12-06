@@ -918,6 +918,11 @@ async function render(env, chat, st, note) {
     reply_markup: { inline_keyboard: kb },
   });
   if (m.result?.message_id) st.ui.push(m.result.message_id);
+  else if (!m.ok && st.home) {
+    // could not write in the group/topic: tell the owner privately
+    const owner = String(env.OWNER_ID || "").split(",")[0].trim();
+    if (owner) await tg(env, "sendMessage", { chat_id: owner, text: `⚠️ Could not send the menu in the group: ${m.description || "?"}\n(Is the bot a member and allowed to send messages there / in that topic?)` });
+  }
   await setState(env, st);
   return null;
 }
@@ -1110,6 +1115,26 @@ const isOwner = (env, id) =>
     .includes(String(id));
 
 async function onMessage(env, msg) {
+  const c0 = (msg.text || "").startsWith("/") ? msg.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+  if (msg.from?.id === 1087968824 && (c0 === "/new" || c0 === "/post")) {
+    // posting as an anonymous group admin: Telegram hides who you are
+    await tg(env, "sendMessage", {
+      chat_id: msg.chat.id,
+      ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}),
+      text: "You are sending this as an anonymous admin, so I cannot tell it is you. Turn off \"Remain anonymous\" in your admin rights for this group and try again.",
+    });
+    return;
+  }
+  if (c0 === "/id") {
+    // helper: shows your user id and this chat/topic id (only for owners)
+    if (!isOwner(env, msg.from?.id)) return;
+    await tg(env, "sendMessage", {
+      chat_id: msg.chat.id,
+      ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}),
+      text: `user: ${msg.from.id}\nchat: ${msg.chat.id} (${msg.chat.type})${msg.message_thread_id ? `\ntopic: ${msg.message_thread_id}` : ""}`,
+    });
+    return;
+  }
   if (!isOwner(env, msg.from?.id)) return; // private bot
   const chat = msg.chat.id;
   const isPrivate = msg.chat.type === "private";
