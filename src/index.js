@@ -1140,22 +1140,6 @@ async function onMessage(env, msg) {
   }
   if (!isOwner(env, msg.from?.id)) return; // private bot
   const chat = msg.chat.id;
-  // team workspace: once a group is set with /sethome, the builder works only there
-  if (c0 === "/sethome" || c0 === "/unsethome") {
-    const say2 = (text) => tg(env, "sendMessage", { chat_id: chat, ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}), text });
-    if (c0 === "/unsethome") {
-      await env.STATE.delete("homechat");
-      return void (await say2("Team workspace removed. The builder works in every chat again."));
-    }
-    if (msg.chat.type === "private") return void (await say2("Send /sethome inside your team group."));
-    await env.STATE.put("homechat", String(chat));
-    return void (await say2("✅ This group is now the team workspace. The builder works only here (private chats are switched off). Start with /new. Use /unsethome to undo."));
-  }
-  const homeChat = await env.STATE.get("homechat");
-  if (homeChat && String(chat) !== homeChat) {
-    if (msg.chat.type === "private") await tg(env, "sendMessage", { chat_id: chat, text: "This bot is used from the team group. Open the group and send /new there." });
-    return;
-  }
   const isPrivate = msg.chat.type === "private";
   const thread = msg.message_thread_id || null;
   const text = (msg.text || "").trim();
@@ -1277,11 +1261,6 @@ async function onMessage(env, msg) {
 async function onCallback(env, cb) {
   if (!isOwner(env, cb.from?.id)) return;
   const chat = cb.message.chat.id;
-  const homeChat = await env.STATE.get("homechat");
-  if (homeChat && String(chat) !== homeChat) {
-    await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: "Use the team group." });
-    return;
-  }
   await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
   st.home = cb.message.chat.type === "private" ? null : { chat, thread: cb.message.message_thread_id || null };
