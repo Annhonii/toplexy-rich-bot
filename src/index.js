@@ -1257,11 +1257,12 @@ async function onMessage(env, msg) {
   const st = await getState(env);
   const p = st.pending;
   if (!isPrivate) {
-    // In a group the builder starts with /new (or /post) and then only listens while it waits for your input
+    // In a group the bot reacts only to /new, /post and to REPLIES to its own messages (so it never hijacks normal chat)
     const c = text.startsWith("/") ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
-    const atHome = st.home && st.home.chat === chat && (st.home.thread || null) === thread;
-    if (!(c === "/new" || c === "/post" || (atHome && p))) return;
-    if (c === "/new" || c === "/post") st.home = { chat, thread };
+    const botId = String(env.BOT_TOKEN || "").split(":")[0];
+    const toBot = !!msg.reply_to_message && String(msg.reply_to_message.from?.id) === botId;
+    if (!(c === "/new" || c === "/post" || toBot)) return;
+    st.home = { chat, thread }; // the session follows the place where you talk to it
   } else st.home = null;
 
   // commands
