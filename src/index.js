@@ -799,7 +799,7 @@ async function onBlocks(env, chat, st, parts) {
   if (v === "list") {
     if (!arr.length && (inside || !st.banner)) return screen(env, chat, st, "No blocks yet. Add something first.", [back]);
     const kb = arr.map((b, n) => [btn(`${n + 1}. ${b.t} • ${(stripTags(b.html) || "—").slice(0, 30)}`, `b:s:${n}`)]);
-    if (!inside) kb.unshift([btn(`🖼 Banner: ${st.banner ? "✅ set (tap to change)" : "none (tap to add)"}`, "b:n")]);
+    if (!inside && st.banner) kb.unshift([btn("🖼 Banner (tap to replace)", "b:n")]); // only for posts that already have a banner
     kb.push(back);
     return screen(env, chat, st, inside ? `🧱 Blocks inside "${st.container.title}": pick one to edit, move or delete:` : "🧱 Pick a block to edit, move or delete:", kb);
   }
