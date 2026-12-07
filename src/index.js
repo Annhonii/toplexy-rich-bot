@@ -1228,6 +1228,29 @@ async function onMessage(env, msg) {
     });
     return;
   }
+  if (c0 === "/speed") {
+    // measures how long each step of a reply takes (milliseconds), to find what is slow
+    if (!isOwner(env, msg.from?.id)) return;
+    const t = async (fn) => {
+      const a = Date.now();
+      await fn();
+      return Date.now() - a;
+    };
+    const th2 = topicOf(msg) ? { message_thread_id: topicOf(msg) } : {};
+    const kvMs = await t(() => env.STATE.get("state"));
+    const kvW = await t(() => env.STATE.put("speedtest", "1", { expirationTtl: 60 }));
+    const meMs = await t(() => tg(env, "getMe", {}));
+    let sent = null;
+    const sendMs = await t(async () => (sent = await tg(env, "sendMessage", { chat_id: msg.chat.id, ...th2, text: "…" })));
+    const rich = await t(() => tg(env, "sendRichMessage", { chat_id: msg.chat.id, ...th2, rich_message: { html: "<p>speed test</p>" } }));
+    const delMs = sent?.result?.message_id ? await t(() => tg(env, "deleteMessage", { chat_id: msg.chat.id, message_id: sent.result.message_id })) : -1;
+    await tg(env, "sendMessage", {
+      chat_id: msg.chat.id,
+      ...th2,
+      text: `⏱ ms\nKV read: ${kvMs}\nKV write: ${kvW}\nTelegram getMe: ${meMs}\nsendMessage: ${sendMs}\nsendRichMessage: ${rich}\ndeleteMessage: ${delMs}\n\n(A normal reply = 1 KV read + ~3-4 Telegram calls + 1 KV write.)`,
+    });
+    return;
+  }
   if (c0 === "/here") {
     // sets the post target to this group (and topic, if you are inside one)
     if (!isOwner(env, msg.from?.id)) return;
@@ -1653,9 +1676,10 @@ const COMMANDS = [
   { command: "cancel", description: "Cancel the current step" },
   { command: "here", description: "Send posts to this group/topic" },
   { command: "id", description: "Show your id, chat id and topic id" },
+  { command: "speed", description: "Measure the bot's reply speed" },
   { command: "start", description: "Help" },
 ];
-const CMD_FLAG = "cmds_v2";
+const CMD_FLAG = "cmds_v3";
 let CMDS_DONE = false;
 // shows the "/" command list in private chats and in groups
 async function setCommands(env) {
