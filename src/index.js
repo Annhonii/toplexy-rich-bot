@@ -485,8 +485,9 @@ async function tg(env, method, params) {
 
 const channel = (env) => env.CHANNEL || "@toplexyupdates";
 
-const freshState = (target = null, home = null) => ({
+const freshState = (target = null, home = null, tname = null) => ({
   v: 2,
+  tname, // saved name of the target (shown instead of the raw link)
   banner: null,
   blocks: [],
   rows: [],
@@ -593,7 +594,7 @@ async function onHistory(env, chat, st, parts) {
   const h = await getHist(env);
   const back = [btn("⬅️ Back to builder", "h:back")];
   if (v === "x") {
-    const f = freshState(st.target, st.home);
+    const f = freshState(st.target, st.home, st.tname);
     f.ui = st.ui;
     return render(env, chat, f, "Stopped editing. Draft cleared.");
   }
@@ -671,7 +672,7 @@ async function onHistory(env, chat, st, parts) {
     const it = h.items.find((x) => x.id === Number(a));
     if (!it) return screen(env, chat, st, "That message is no longer in history.", [[btn("⬅️ Chats", "h:list")]]);
     await dropMedia(env);
-    const f = freshState(st.target, st.home);
+    const f = freshState(st.target, st.home, st.tname);
     Object.assign(f, JSON.parse(JSON.stringify(it.snap)));
     f.ui = st.ui;
     f.editing = { id: it.id, chat_id: it.chat_id, message_id: it.message_id, name: it.name };
@@ -716,6 +717,78 @@ const srcText = (sr) => {
   return d.text;
 };
 
+// ---------------------------------------------------------------- saved targets (name -> channel/topic)
+
+async function getTargets(env) {
+  try {
+    const raw = await env.STATE.get("targets");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return [];
+}
+async function saveTarget(env, name, target) {
+  const list = (await getTargets(env)).filter((x) => x.name.toLowerCase() !== name.toLowerCase());
+  list.push({ name, target });
+  await env.STATE.put("targets", JSON.stringify(list.slice(-30)));
+}
+
+async function onTargets(env, chat, st, parts) {
+  const [, v, a] = parts;
+  const list = await getTargets(env);
+  const back = [btn("⬅️ Back to builder", "h:back")];
+  const i = Number(a);
+  if (v === "s") {
+    const t = list[i];
+    if (!t) return render(env, chat, st, "That target no longer exists.");
+    return apply(env, chat, st, (s) => {
+      s.target = t.target;
+      s.tname = t.name;
+    }, `🎯 Target: ${t.name}`);
+  }
+  if (v === "add") {
+    return apply(env, chat, st, (s) => {
+      s.pending = { type: "tadd", step: "name", ready: false, data: {}, opts: {} };
+    }, "✍️ Send a NAME for this target.\\nExample: Mandir Gang › Memes");
+  }
+  if (v === "raw") return apply(env, chat, st, (s) => startPending(s, "target"), PROMPT.target);
+  if (v === "x") {
+    const t = list[i];
+    if (t) await env.STATE.put("targets", JSON.stringify(list.filter((_, n) => n !== i)));
+    return onTargets(env, chat, st, ["tg", "list"]);
+  }
+  if (v === "d") {
+    if (!list.length) return onTargets(env, chat, st, ["tg", "list"]);
+    return screen(env, chat, st, "🗑 Tap a target to delete it:", [...list.map((t, n) => [btn(`🗑 ${t.name}`.slice(0, 50), `tg:x:${n}`)]), [btn("⬅️ Targets", "tg:list")]]);
+  }
+  // list
+  const kb = list.map((t, n) => [btn(`${st.target === t.target ? "✅" : "📌"} ${t.name}`.slice(0, 50), `tg:s:${n}`)]);
+  kb.push([btn("➕ Add new target", "tg:add"), ...(list.length ? [btn("🗑 Delete", "tg:d")] : [])]);
+  kb.push([btn("⌨️ Type a link/@username (not saved)", "tg:raw")], back);
+  return screen(env, chat, st, `🎯 Current target: ${tlabel(st, env)}\\n\\n${list.length ? "Pick a saved target:" : "No saved targets yet. Add one with a name, so you do not have to remember links."}`, kb);
+}
+
+// pending "tadd": step 1 = name, step 2 = link / @username / id
+async function targetAddInput(env, chat, st, text) {
+  const p = st.pending;
+  if (p.step === "name") {
+    const name = text.split("\\n")[0].trim().slice(0, 40);
+    if (!name) return render(env, chat, st, "Send a name for this target.");
+    return apply(env, chat, st, (s) => {
+      s.pending.data = { name };
+      s.pending.step = "link";
+    }, `Now send the LINK for "${name}":\\n• topic link (https://t.me/c/…/5) or a channel @username or a group id\\n• or send /here inside that group topic`);
+  }
+  const t = normTarget(text);
+  if (!t) return render(env, chat, st, "Not a valid link. Send a topic link (https://t.me/c/…/5), @channel, a group id, or /here inside the topic.");
+  const name = p.data.name;
+  await saveTarget(env, name, t);
+  return apply(env, chat, st, (s) => {
+    s.pending = null;
+    s.target = t;
+    s.tname = name;
+  }, `✅ Saved "${name}" and selected it as the target.`);
+}
+
 // ---------------------------------------------------------------- forward a message to a group/topic
 
 // st.fwd = { chat_id, message_id, copy } : the message that will be forwarded
@@ -727,7 +800,7 @@ async function fwdScreen(env, chat, st, note) {
     st,
     note || "📨 Where should this message go?\nTap the button for your current target, or send a topic link / @channel / group id.\n(Tip: send /here inside a group topic to make it the target.)",
     [
-      [btn(`🎯 Send to: ${prettyTarget(st.target || channel(env))}`.slice(0, 60), "f:go")],
+      [btn(`🎯 Send to: ${tlabel(st, env)}`.slice(0, 60), "f:go")],
       [btn(`🔁 Mode: ${f.copy ? "Copy (no source)" : "Forward (with source)"}`, "f:m")],
       [btn("❌ Cancel", "f:x")],
     ]
@@ -951,7 +1024,7 @@ async function onButtons(env, chat, st, parts) {
 function statusLine(env, st) {
   return (
     `Blocks: ${st.blocks.length} • Banner: ${st.banner ? "✅" : "—"} • Button rows: ${st.rows.length}\n` +
-    `Target: ${prettyTarget(st.target || channel(env))}` +
+    `Target: ${tlabel(st, env)}` +
     (st.editing ? `\n✏️ Editing message #${st.editing.id} (${st.editing.name})` : "") +
     (st.container ? `\n🔽 Expandable "${st.container.title}": ${st.container.blocks.length} block(s) inside` : "")
   );
@@ -980,6 +1053,9 @@ function normTarget(text) {
   else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/?$/i))) t = "@" + m[1];
   return /^(@[A-Za-z0-9_]{4,}|-?\d{5,})(#\d+)?$/.test(t) ? t : null;
 }
+
+// name shown for the target: the saved name if there is one, else the link/username
+const tlabel = (st, env) => (st.tname ? st.tname : prettyTarget(st.target || channel(env)));
 
 const th = (st) => (st && st.home && st.home.thread ? { message_thread_id: st.home.thread } : {});
 
@@ -1018,7 +1094,7 @@ async function render(env, chat, st, note) {
   const head = st.confirm
     ? st.editing
       ? `Update message #${st.editing.id} in ${st.editing.name}?`
-      : `Send to ${prettyTarget(st.target || channel(env))}?`
+      : `Send to ${tlabel(st, env)}?`
     : note || auto || idle;
   const m = await tg(env, "sendMessage", {
     chat_id: chat,
@@ -1179,6 +1255,7 @@ function consumeText(st, text) {
         const t = normTarget(text);
         if (!t) return "Send a channel username (@channel), or paste the link of a topic (https://t.me/c/…/…), or send /here inside the topic.";
         st.target = t;
+        st.tname = null;
       }
       st.pending = null;
       return null;
@@ -1244,8 +1321,17 @@ async function onMessage(env, msg) {
     if (msg.chat.type === "private") return void (await say2("Send /here inside the group (or its topic) where the posts should go."));
     const stH = await getState(env);
     stH.target = String(msg.chat.id) + (topicOf(msg) ? "#" + topicOf(msg) : "");
+    stH.tname = null;
+    let savedAs = "";
+    if (stH.pending && stH.pending.type === "tadd" && stH.pending.step === "link") {
+      // you were adding a named target: /here inside the topic gives the link
+      savedAs = stH.pending.data.name;
+      await saveTarget(env, savedAs, stH.target);
+      stH.tname = savedAs;
+      stH.pending = null;
+    }
     await setState(env, stH);
-    return void (await say2(`🎯 Posts will now go to this ${topicOf(msg) ? "topic" : "group"} (${prettyTarget(stH.target)}). Make sure the bot is allowed to post here.`));
+    return void (await say2(`🎯 ${savedAs ? `Saved as "${savedAs}". ` : ""}Posts will now go to this ${topicOf(msg) ? "topic" : "group"} (${prettyTarget(stH.target)}). Make sure the bot is allowed to post here.`));
   }
   if (c0 === "/id") {
     // helper: shows your user id and this chat/topic id (only for owners)
@@ -1279,7 +1365,7 @@ async function onMessage(env, msg) {
     const cmd = text.split(/\s+/)[0].split("@")[0].toLowerCase();
     if (cmd === "/new" || cmd === "/post") {
       await dropMedia(env);
-      const f = freshState(st.target, st.home);
+      const f = freshState(st.target, st.home, st.tname);
       f.ui = st.ui;
       return void (await render(env, chat, f, "New post started. Choose a block from the menu."));
     }
@@ -1304,6 +1390,8 @@ async function onMessage(env, msg) {
       return void (await fwdScreen(env, chat, st, "That is not a valid target. Send a topic link, @channel or a group id, or tap a button."));
     }
   }
+
+  if (p && p.type === "tadd" && text && !text.startsWith("/")) return void (await targetAddInput(env, chat, st, text));
 
   // photo
   if (msg.photo) {
@@ -1403,11 +1491,13 @@ async function onCallback(env, cb) {
   if (k === "h") return void (await onHistory(env, chat, st, parts));
   if (k === "r") return void (await onButtons(env, chat, st, parts));
   if (k === "f") return void (await onFwd(env, chat, st, v));
+  if (k === "tg") return void (await onTargets(env, chat, st, parts));
   if (k === "b") return void (await onBlocks(env, chat, st, parts));
 
   if (k === "m") {
     if (st.container && ["banner", "expand", "buttons", "target"].includes(v))
       return void (await render(env, chat, st, "This option is not available inside an expandable. First tap ⬅️ Back to main message."));
+    if (v === "target" && !st.container && !st.pending) return void (await onTargets(env, chat, st, ["tg", "list"]));
     if (v === "buttons" && !st.container && !st.pending && st.rows.length) return void (await onButtons(env, chat, st, ["r", "list"]));
     if (v === "space") {
       return void (await apply(
@@ -1534,7 +1624,7 @@ async function onCallback(env, cb) {
 
   if (k === "clr") {
     await dropMedia(env);
-    const f = freshState(st.target, st.home);
+    const f = freshState(st.target, st.home, st.tname);
     f.ui = st.ui;
     f.editing = st.editing || null;
     return void (await render(env, chat, f, "Everything cleared."));
@@ -1623,7 +1713,7 @@ async function onCallback(env, cb) {
       const same = !r.ok && /not modified/i.test(r.description || "");
       if (r.ok || same) {
         await recordEdited(env, ed.id, st, who(cb.from));
-        const f = freshState(st.target, st.home);
+        const f = freshState(st.target, st.home, st.tname);
         f.ui = st.ui;
         return void (await render(env, chat, f, same ? `ℹ️ Nothing changed in #${ed.id}.` : `✅ Message #${ed.id} updated in ${ed.name}`));
       }
@@ -1641,9 +1731,9 @@ async function onCallback(env, cb) {
       } catch (e) {
         console.log("history error", String(e));
       }
-      const f = freshState(st.target, st.home);
+      const f = freshState(st.target, st.home, st.tname);
       f.ui = st.ui;
-      return void (await render(env, chat, f, `✅ Posted: ${prettyTarget(target)}`));
+      return void (await render(env, chat, f, `✅ Posted: ${st.tname || prettyTarget(target)}`));
     }
     st.confirm = false;
     return void (
@@ -1651,7 +1741,7 @@ async function onCallback(env, cb) {
         env,
         chat,
         st,
-        `❌ Could not post to the channel:\n${r.description || "?"}\n\nCheck: is the bot a member/admin of ${prettyTarget(target)} and allowed to post there? Is the topic correct?`
+        `❌ Could not post to the channel:\n${r.description || "?"}\n\nCheck: is the bot a member/admin of ${st.tname || prettyTarget(target)} and allowed to post there? Is the topic correct?`
       )
     );
   }
