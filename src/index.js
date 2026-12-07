@@ -797,11 +797,20 @@ async function onBlocks(env, chat, st, parts) {
   const A = (s) => (s.container ? s.container.blocks : s.blocks);
   const back = [btn("⬅️ Back to builder", "h:back")];
   if (v === "list") {
-    if (!arr.length) return screen(env, chat, st, "No blocks yet. Add something first.", [back]);
+    if (!arr.length && (inside || !st.banner)) return screen(env, chat, st, "No blocks yet. Add something first.", [back]);
     const kb = arr.map((b, n) => [btn(`${n + 1}. ${b.t} • ${(stripTags(b.html) || "—").slice(0, 30)}`, `b:s:${n}`)]);
+    if (!inside) kb.unshift([btn(`🖼 Banner: ${st.banner ? "✅ set (tap to change)" : "none (tap to add)"}`, "b:n")]);
     kb.push(back);
     return screen(env, chat, st, inside ? `🧱 Blocks inside "${st.container.title}": pick one to edit, move or delete:` : "🧱 Pick a block to edit, move or delete:", kb);
   }
+  if (v === "n" && !inside) {
+    const kb = [[btn(st.banner ? "🔁 Replace banner" : "➕ Add banner", "b:nr")]];
+    if (st.banner) kb.push([btn("🗑 Remove banner", "b:nx")]);
+    kb.push([btn("⬅️ Blocks", "b:list")]);
+    return screen(env, chat, st, st.banner ? "🖼 Current banner is shown above." : "🖼 No banner yet.", kb, st.banner ? payload({ ...freshState(), banner: st.banner, blocks: [{ t: "space", html: "<p>&nbsp;</p>" }] }, false) : undefined);
+  }
+  if (v === "nr" && !inside) return apply(env, chat, st, (s) => startPending(s, "banner"), PROMPT.banner);
+  if (v === "nx" && !inside) return apply(env, chat, st, (s) => void (s.banner = null), "Banner removed ✅");
   const b = arr[i];
   if (!b) return screen(env, chat, st, "That block no longer exists.", [back]);
   if (v === "s") {
