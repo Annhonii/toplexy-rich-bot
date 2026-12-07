@@ -766,6 +766,15 @@ async function onFwd(env, chat, st, v) {
 // ---------------------------------------------------------------- edit existing blocks
 
 const REPLACEABLE = ["doc", "text", "quote", "list", "table", "formula", "heading", "raw"];
+// the "add a block" choices, used for inserting (action "i") and replacing (action "q")
+const typeGrid = (act, i) => [
+  [btn("📝 Text", `b:${act}:${i}:text`), btn("📋 List", `b:${act}:${i}:list`), btn("💬 Quote", `b:${act}:${i}:quote`)],
+  [btn("📊 Table", `b:${act}:${i}:table`), btn("🔠 Heading", `b:${act}:${i}:heading`)],
+  [btn("🖼 Photo", `b:${act}:${i}:photo`), btn("🎞 Slideshow/Collage", `b:${act}:${i}:media`)],
+  [btn("➖ Divider", `b:${act}:${i}:divider`), btn("⬜ Space", `b:${act}:${i}:space`), btn("📎 File", `b:${act}:${i}:doc`)],
+  [btn("🧩 Raw HTML", `b:${act}:${i}:raw`)],
+];
+
 async function onBlocks(env, chat, st, parts) {
   const [, v, a] = parts;
   const i = Number(a);
@@ -801,17 +810,11 @@ async function onBlocks(env, chat, st, parts) {
     if (!inside && b.t === "expand" && b.c) kb.push([btn("🔽 Open this expandable (add files/text/photos inside)", `b:o:${i}`)]);
     if (!inside && b.t === "expand" && b.c) kb.push([btn(tick(b.c.open, "📖 Opened by default"), `b:t:${i}`)]);
     if (b.t !== "divider") kb.push([btn("✏️ Edit HTML (change text in place)", `b:e:${i}`)]);
-    if (REPLACEABLE.includes(b.t)) kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
+    kb.push([btn("🔁 Replace with new content", `b:r:${i}`)]);
     kb.push([btn("⬆️ Move up", `b:u:${i}`), btn("⬇️ Move down", `b:d:${i}`)]);
     kb.push([btn("🗑 Delete", `b:x:${i}`)]);
     kb.push([btn("➕ Add a new block right after this one:", "b:noop")]);
-    kb.push(
-      [btn("📝 Text", `b:i:${i}:text`), btn("📋 List", `b:i:${i}:list`), btn("💬 Quote", `b:i:${i}:quote`)],
-      [btn("📊 Table", `b:i:${i}:table`), btn("🔠 Heading", `b:i:${i}:heading`)],
-      [btn("🖼 Photo", `b:i:${i}:photo`), btn("🎞 Slideshow/Collage", `b:i:${i}:media`)],
-      [btn("➖ Divider", `b:i:${i}:divider`), btn("⬜ Space", `b:i:${i}:space`), btn("📎 File", `b:i:${i}:doc`)],
-      [btn("🧩 Raw HTML", `b:i:${i}:raw`)]
-    );
+    kb.push(...typeGrid("i", i));
     kb.push([btn("⬅️ Blocks", "b:list")]);
     return screen(env, chat, st, `Block ${i + 1} (${b.t})`, kb, payload({ ...freshState(), blocks: [b] }, false));
   }
@@ -859,10 +862,21 @@ async function onBlocks(env, chat, st, parts) {
     }, "✏️ The current HTML of the block is sent above. Copy it, change what you need and send it back.");
   }
   if (v === "r") {
+    // pick what the block should become (any type)
+    return screen(env, chat, st, `🔁 Replace block ${i + 1} with:`, [...typeGrid("q", i), [btn("⬅️ Back", `b:s:${i}`)]]);
+  }
+  if (v === "q") {
+    const type = parts[3];
+    if (type === "divider" || type === "space") {
+      return apply(env, chat, st, (s) => {
+        A(s)[i] = type === "divider" ? { t: "divider", html: "<hr/>" } : { t: "space", html: "<p>&nbsp;</p>" };
+      }, `Block ${i + 1} replaced ✅`);
+    }
+    if (!PROMPT[type]) return;
     return apply(env, chat, st, (s) => {
-      startPending(s, b.t);
+      startPending(s, type);
       s.pending.at = i;
-    }, PROMPT[b.t]);
+    }, PROMPT[type]);
   }
   if (v === "u" || v === "d") {
     const j = v === "u" ? i - 1 : i + 1;
