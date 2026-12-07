@@ -43,7 +43,7 @@ const PROMPT = {
   raw: "🧩 Send rich HTML (for example <details><summary>..</summary>..</details>).",
   buttons:
     "🔘 How many buttons do you want? Send a number (1 to 20).\n(Or send them all at once: Name | https://link ; Name2 | https://link2, one line = one row)",
-  target: "🎯 Send the channel username, for example @toplexyupdates",
+  target: "🎯 Send the channel username (@toplexyupdates), or paste the LINK of a topic of your group.\n(Or simply send /here inside that group topic.)",
   photo: "🖼 Send a photo (or an image link), then tap ✅ Done.",
 };
 
@@ -553,12 +553,13 @@ const who = (u) => (u ? u.first_name || (u.username ? "@" + u.username : String(
 
 async function recordSent(env, st, res, target, by = "") {
   const chat = res.chat || {};
-  const cid = String(chat.id ?? target);
-  const name = chat.title || (chat.username ? "@" + chat.username : String(target));
+  const topic = parseTarget(target).thread;
+  const cid = String(chat.id ?? parseTarget(target).chat_id) + (topic ? "#" + topic : "");
+  const name = (chat.title || (chat.username ? "@" + chat.username : parseTarget(target).chat_id)) + (topic ? ` › topic ${topic}` : "");
   const h = await getHist(env);
   h.seq += 1;
   h.counts[cid] = { name, count: ((h.counts[cid] || {}).count || 0) + 1 };
-  h.items.unshift({ id: h.seq, chat_id: cid, message_id: res.message_id, name, ts: Date.now(), by, preview: previewOf(st), snap: snapOf(st) });
+  h.items.unshift({ id: h.seq, chat_id: String(chat.id ?? parseTarget(target).chat_id), key: cid, message_id: res.message_id, name, ts: Date.now(), by, preview: previewOf(st), snap: snapOf(st) });
   h.items = h.items.slice(0, HIST_MAX);
   await env.STATE.put("history", JSON.stringify(h));
 }
@@ -609,7 +610,7 @@ async function onHistory(env, chat, st, parts) {
   if (v === "c") {
     const page = Number(b) || 0;
     const info = h.counts[a];
-    const items = h.items.filter((x) => x.chat_id === a);
+    const items = h.items.filter((x) => (x.key || x.chat_id) === a);
     const PS = 5;
     const slice = items.slice(page * PS, page * PS + PS);
     const kb = slice.map((x) => [btn(`#${x.id} • ${fmtTime(x.ts)} • ${x.by ? x.by.slice(0, 10) + " • " : ""}${x.preview}`, `h:m:${x.id}`)]);
@@ -642,7 +643,7 @@ async function onHistory(env, chat, st, parts) {
       h.items = [];
     } else {
       delete h.counts[a];
-      h.items = h.items.filter((x) => x.chat_id !== a);
+      h.items = h.items.filter((x) => (x.key || x.chat_id) !== a);
     }
     await env.STATE.put("history", JSON.stringify(h));
     return screen(env, chat, st, "🧹 History cleared.", [[btn("📜 History", "h:list")], back]);
@@ -656,7 +657,7 @@ async function onHistory(env, chat, st, parts) {
       chat,
       st,
       `Message #${it.id} in ${it.name}\nSent: ${fmtTime(it.ts)}${it.by ? ` by ${it.by}` : ""}${it.edited ? `\nEdited: ${fmtTime(it.edited)}${it.editedBy ? ` by ${it.editedBy}` : ""}` : ""}`,
-      [[btn("✏️ Edit this message", `h:e:${it.id}`)], [btn("⬅️ Back", `h:c:${it.chat_id}:0`)]],
+      [[btn("✏️ Edit this message", `h:e:${it.id}`)], [btn("⬅️ Back", `h:c:${it.key || it.chat_id}:0`)]],
       payload(tmp, false)
     );
   }
@@ -874,13 +875,25 @@ async function onButtons(env, chat, st, parts) {
 function statusLine(env, st) {
   return (
     `Blocks: ${st.blocks.length} • Banner: ${st.banner ? "✅" : "—"} • Button rows: ${st.rows.length}\n` +
-    `Target: ${st.target || channel(env)}` +
+    `Target: ${prettyTarget(st.target || channel(env))}` +
     (st.editing ? `\n✏️ Editing message #${st.editing.id} (${st.editing.name})` : "") +
     (st.container ? `\n🔽 Expandable "${st.container.title}": ${st.container.blocks.length} block(s) inside` : "")
   );
 }
 
 // Sends the preview + menu. If Telegram rejects the preview, returns the error text (and does not send the menu).
+// A target is "@channel", "-100123" or "<chat>#<topic id>" (a topic of a group)
+const parseTarget = (t) => {
+  const m = String(t || "").match(/^(.+)#(\d+)$/);
+  return m ? { chat_id: m[1], thread: Number(m[2]) } : { chat_id: String(t || ""), thread: null };
+};
+const prettyTarget = (t) => {
+  const x = parseTarget(t);
+  return x.thread ? `${x.chat_id} › topic ${x.thread}` : String(t);
+};
+// topic ids only exist for real forum topics; replies in a normal group also carry a thread id
+const topicOf = (m) => (m && m.is_topic_message && m.message_thread_id ? m.message_thread_id : null);
+
 const th = (st) => (st && st.home && st.home.thread ? { message_thread_id: st.home.thread } : {});
 
 async function render(env, chat, st, note) {
@@ -912,7 +925,7 @@ async function render(env, chat, st, note) {
   const head = st.confirm
     ? st.editing
       ? `Update message #${st.editing.id} in ${st.editing.name}?`
-      : `Send to ${st.target || channel(env)}?`
+      : `Send to ${prettyTarget(st.target || channel(env))}?`
     : note || auto || idle;
   const m = await tg(env, "sendMessage", {
     chat_id: chat,
@@ -1069,8 +1082,16 @@ function consumeText(st, text) {
       return null;
     }
     case "target":
-      if (!/^@[A-Za-z0-9_]{4,}$/.test(text) && !/^-?\d{5,}$/.test(text)) return "Send it like this: @channelusername";
-      st.target = text;
+      {
+        let t = text.trim();
+        let m = t.match(/^https?:\/\/t\.me\/c\/(\d+)\/(\d+)(?:\/\d+)?/i); // private group topic link
+        if (m) t = `-100${m[1]}#${m[2]}`;
+        else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/(\d+)(?:\/\d+)?/i))) t = `@${m[1]}#${m[2]}`; // public group topic link
+        else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/?$/i))) t = "@" + m[1];
+        if (!/^(@[A-Za-z0-9_]{4,}|-?\d{5,})(#\d+)?$/.test(t))
+          return "Send a channel username (@channel), or paste the link of a topic (https://t.me/c/…/…), or send /here inside the topic.";
+        st.target = t;
+      }
       st.pending = null;
       return null;
     case "banner":
@@ -1123,25 +1144,35 @@ async function onMessage(env, msg) {
     // posting as an anonymous group admin: Telegram hides who you are
     await tg(env, "sendMessage", {
       chat_id: msg.chat.id,
-      ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}),
+      ...(topicOf(msg) ? { message_thread_id: topicOf(msg) } : {}),
       text: "You are sending this as an anonymous admin, so I cannot tell it is you. Turn off \"Remain anonymous\" in your admin rights for this group and try again.",
     });
     return;
+  }
+  if (c0 === "/here") {
+    // sets the post target to this group (and topic, if you are inside one)
+    if (!isOwner(env, msg.from?.id)) return;
+    const say2 = (text) => tg(env, "sendMessage", { chat_id: msg.chat.id, ...(topicOf(msg) ? { message_thread_id: topicOf(msg) } : {}), text });
+    if (msg.chat.type === "private") return void (await say2("Send /here inside the group (or its topic) where the posts should go."));
+    const stH = await getState(env);
+    stH.target = String(msg.chat.id) + (topicOf(msg) ? "#" + topicOf(msg) : "");
+    await setState(env, stH);
+    return void (await say2(`🎯 Posts will now go to this ${topicOf(msg) ? "topic" : "group"} (${prettyTarget(stH.target)}). Make sure the bot is allowed to post here.`));
   }
   if (c0 === "/id") {
     // helper: shows your user id and this chat/topic id (only for owners)
     if (!isOwner(env, msg.from?.id)) return;
     await tg(env, "sendMessage", {
       chat_id: msg.chat.id,
-      ...(msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {}),
-      text: `user: ${msg.from.id}\nchat: ${msg.chat.id} (${msg.chat.type})${msg.message_thread_id ? `\ntopic: ${msg.message_thread_id}` : ""}`,
+      ...(topicOf(msg) ? { message_thread_id: topicOf(msg) } : {}),
+      text: `user: ${msg.from.id}\nchat: ${msg.chat.id} (${msg.chat.type})${topicOf(msg) ? `\ntopic: ${topicOf(msg)}` : ""}`,
     });
     return;
   }
   if (!isOwner(env, msg.from?.id)) return; // private bot
   const chat = msg.chat.id;
   const isPrivate = msg.chat.type === "private";
-  const thread = msg.message_thread_id || null;
+  const thread = topicOf(msg);
   const text = (msg.text || "").trim();
   const caption = (msg.caption || "").trim();
   const st = await getState(env);
@@ -1263,7 +1294,7 @@ async function onCallback(env, cb) {
   const chat = cb.message.chat.id;
   await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
-  st.home = cb.message.chat.type === "private" ? null : { chat, thread: cb.message.message_thread_id || null };
+  st.home = cb.message.chat.type === "private" ? null : { chat, thread: topicOf(cb.message) };
   const parts = (cb.data || "").split(":");
   const [k, v, w] = parts;
 
@@ -1499,7 +1530,8 @@ async function onCallback(env, cb) {
       );
     }
     const target = st.target || channel(env);
-    const r = await tg(env, "sendRichMessage", { chat_id: target, ...pl });
+    const tt = parseTarget(target);
+    const r = await tg(env, "sendRichMessage", { chat_id: tt.chat_id, ...(tt.thread ? { message_thread_id: tt.thread } : {}), ...pl });
     if (r.ok) {
       try {
         await recordSent(env, st, r.result || {}, target, who(cb.from));
@@ -1508,7 +1540,7 @@ async function onCallback(env, cb) {
       }
       const f = freshState(st.target, st.home);
       f.ui = st.ui;
-      return void (await render(env, chat, f, `✅ Posted: ${target}`));
+      return void (await render(env, chat, f, `✅ Posted: ${prettyTarget(target)}`));
     }
     st.confirm = false;
     return void (
@@ -1516,7 +1548,7 @@ async function onCallback(env, cb) {
         env,
         chat,
         st,
-        `❌ Could not post to the channel:\n${r.description || "?"}\n\nCheck: is the bot an admin in ${target}? Is the target correct?`
+        `❌ Could not post to the channel:\n${r.description || "?"}\n\nCheck: is the bot a member/admin of ${prettyTarget(target)} and allowed to post there? Is the topic correct?`
       )
     );
   }
@@ -1526,10 +1558,11 @@ const COMMANDS = [
   { command: "new", description: "Start a new post" },
   { command: "post", description: "Start a new post (same as /new)" },
   { command: "cancel", description: "Cancel the current step" },
+  { command: "here", description: "Send posts to this group/topic" },
   { command: "id", description: "Show your id, chat id and topic id" },
   { command: "start", description: "Help" },
 ];
-const CMD_FLAG = "cmds_v1";
+const CMD_FLAG = "cmds_v2";
 // shows the "/" command list in private chats and in groups
 async function setCommands(env) {
   const out = [];
