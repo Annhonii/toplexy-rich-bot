@@ -10,3 +10,8 @@ CHANNEL = "@toplexytest"
 [[kv_namespaces]]
 binding = "STATE"
 id = "59ea6ef98d1d44069c7dfbe961bea632"
+
+# run the worker close to the Telegram API / KV to cut reply time
+[placement]
+mode = "smart"
+

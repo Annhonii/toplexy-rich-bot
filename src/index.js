@@ -577,7 +577,7 @@ async function recordEdited(env, id, st, by = "") {
 
 // plain screen (no preview): replaces the old UI messages
 async function screen(env, chat, st, text, kb, previewPl) {
-  for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
+  const dels = dropUi(env, chat, st.ui);
   st.ui = [];
   if (previewPl) {
     const r = await tg(env, "sendRichMessage", { chat_id: chat, ...th(st), ...previewPl });
@@ -585,7 +585,7 @@ async function screen(env, chat, st, text, kb, previewPl) {
   }
   const m = await tg(env, "sendMessage", { chat_id: chat, ...th(st), text, reply_markup: { inline_keyboard: kb } });
   if (m.result?.message_id) st.ui.push(m.result.message_id);
-  await setState(env, st);
+  await Promise.all([setState(env, st), dels]);
 }
 
 async function onHistory(env, chat, st, parts) {
@@ -959,14 +959,20 @@ function normTarget(text) {
 
 const th = (st) => (st && st.home && st.home.thread ? { message_thread_id: st.home.thread } : {});
 
+// deletes the old menu/preview messages in parallel; the caller awaits the result later, while the new ones are being sent
+const dropUi = (env, chat, ids) => Promise.all((ids || []).map((id) => tg(env, "deleteMessage", { chat_id: chat, message_id: id })));
+
 async function render(env, chat, st, note) {
-  for (const id of st.ui || []) await tg(env, "deleteMessage", { chat_id: chat, message_id: id });
+  const dels = dropUi(env, chat, st.ui);
   st.ui = [];
 
   const pl = payload(st, true);
   if (pl) {
     const r = await tg(env, "sendRichMessage", { chat_id: chat, ...th(st), ...pl });
-    if (!r.ok) return r.description || "unknown error";
+    if (!r.ok) {
+      await dels;
+      return r.description || "unknown error";
+    }
     if (r.result?.message_id) st.ui.push(r.result.message_id);
   }
 
@@ -1002,7 +1008,7 @@ async function render(env, chat, st, note) {
     const owner = String(env.OWNER_ID || "").split(",")[0].trim();
     if (owner) await tg(env, "sendMessage", { chat_id: owner, text: `⚠️ Could not send the menu in the group: ${m.description || "?"}\n(Is the bot a member and allowed to send messages there / in that topic?)` });
   }
-  await setState(env, st);
+  await Promise.all([setState(env, st), dels]);
   return null;
 }
 
@@ -1363,7 +1369,6 @@ async function onMessage(env, msg) {
 async function onCallback(env, cb) {
   if (!isOwner(env, cb.from?.id)) return;
   const chat = cb.message.chat.id;
-  await tg(env, "answerCallbackQuery", { callback_query_id: cb.id });
   const st = await getState(env);
   st.home = cb.message.chat.type === "private" ? null : { chat, thread: topicOf(cb.message) };
   const parts = (cb.data || "").split(":");
@@ -1636,6 +1641,7 @@ const COMMANDS = [
   { command: "start", description: "Help" },
 ];
 const CMD_FLAG = "cmds_v2";
+let CMDS_DONE = false;
 // shows the "/" command list in private chats and in groups
 async function setCommands(env) {
   const out = [];
@@ -1646,12 +1652,24 @@ async function setCommands(env) {
 
 async function handle(env, update) {
   try {
-    if ((await env.STATE.get(CMD_FLAG)) !== "1") {
-      const r = await setCommands(env);
-      if (r.every((x) => x.ok)) await env.STATE.put(CMD_FLAG, "1");
+    if (!CMDS_DONE) {
+      if ((await env.STATE.get(CMD_FLAG)) !== "1") {
+        const r = await setCommands(env);
+        if (r.every((x) => x.ok)) await env.STATE.put(CMD_FLAG, "1");
+      }
+      CMDS_DONE = true; // remembered while this worker instance lives: no KV read on every update
     }
     if (update.message) await onMessage(env, update.message);
-    else if (update.callback_query) await onCallback(env, update.callback_query);
+    else if (update.callback_query) {
+      const cb = update.callback_query;
+      // answer the button tap in parallel with the real work (it only stops the spinner)
+      const ack = isOwner(env, cb.from?.id) ? tg(env, "answerCallbackQuery", { callback_query_id: cb.id }) : null;
+      try {
+        await onCallback(env, cb);
+      } finally {
+        await ack;
+      }
+    }
   } catch (e) {
     console.log("handler error", String(e), e && e.stack);
   }
