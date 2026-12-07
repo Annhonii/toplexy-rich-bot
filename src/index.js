@@ -952,14 +952,15 @@ function statusLine(env, st) {
 // A target is "@channel", "-100123" or "<chat>#<topic id>" (a topic of a group)
 const parseTarget = (t) => {
   const m = String(t || "").match(/^(.+)#(\d+)$/);
-  return m ? { chat_id: m[1], thread: Number(m[2]) } : { chat_id: String(t || ""), thread: null };
+  // topic id 1 is the "General" topic: Telegram wants NO message_thread_id for it
+  return m ? { chat_id: m[1], thread: Number(m[2]) === 1 ? null : Number(m[2]), general: Number(m[2]) === 1 } : { chat_id: String(t || ""), thread: null };
 };
 const prettyTarget = (t) => {
   const x = parseTarget(t);
-  return x.thread ? `${x.chat_id} › topic ${x.thread}` : String(t);
+  return x.thread ? `${x.chat_id} › topic ${x.thread}` : x.general ? `${x.chat_id} › General` : String(t);
 };
 // topic ids only exist for real forum topics; replies in a normal group also carry a thread id
-const topicOf = (m) => (m && m.is_topic_message && m.message_thread_id ? m.message_thread_id : null);
+const topicOf = (m) => (m && m.is_topic_message && m.message_thread_id && m.message_thread_id !== 1 ? m.message_thread_id : null);
 
 // text -> "@channel" | "-100123" | "<chat>#<topic>" or null
 function normTarget(text) {
