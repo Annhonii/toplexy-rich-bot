@@ -394,6 +394,7 @@ const mainKb = (st) => [
     ? [[btn("🔽 Add more to the last expandable", "c:reopen")]]
     : []),
   [btn("↩️ Undo", "u"), btn("🗑 Clear", "clr"), btn(st && st.editing ? "✏️ Update" : "🚀 Send", "send")],
+  ...(st && st.editing ? [] : [[btn("⏰ Schedule", "sc:new"), btn("📅 Scheduled", "sc:list")]]),
 ];
 
 // This menu is shown while an expandable is open: blocks go inside it
@@ -787,6 +788,191 @@ async function targetAddInput(env, chat, st, text) {
     s.target = t;
     s.tname = name;
   }, `✅ Saved "${name}" and selected it as the target.`);
+}
+
+// ---------------------------------------------------------------- scheduled posts (cron checks every minute)
+
+const IST = 5.5 * 3600e3; // schedule times are in Indian time
+const fmtWhen = (ms) => new Date(ms).toLocaleString("en-GB", { timeZone: "Asia/Kolkata", weekday: "short", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+
+// "18:30" (today, or tomorrow if passed) | "tomorrow 9:00" | "25/12 18:30" | "25/12/2026 18:30" | "in 45m" | "in 2h" -> epoch ms, or null
+export function parseWhen(text, now = Date.now()) {
+  const t = String(text || "").trim().toLowerCase();
+  let m = t.match(/^(?:in\s+|\+)(\d+)\s*(m|min|mins|h|hr|hrs|d)\b/);
+  if (m) return now + Number(m[1]) * ({ m: 60e3, min: 60e3, mins: 60e3, h: 3600e3, hr: 3600e3, hrs: 3600e3, d: 86400e3 }[m[2]]);
+  const loc = new Date(now + IST); // "wall clock" in IST read through the UTC getters
+  const at = (y, mo, d, h, mi) => (h > 23 || mi > 59 ? null : Date.UTC(y, mo, d, h, mi) - IST);
+  m = t.match(/^(?:tomorrow|tmrw|kal)\s+(\d{1,2})(?::(\d{2}))?$/);
+  if (m) return at(loc.getUTCFullYear(), loc.getUTCMonth(), loc.getUTCDate() + 1, Number(m[1]), Number(m[2] || 0));
+  m = t.match(/^(?:today\s+)?(\d{1,2}):(\d{2})$/);
+  if (m) {
+    let v = at(loc.getUTCFullYear(), loc.getUTCMonth(), loc.getUTCDate(), Number(m[1]), Number(m[2]));
+    if (v !== null && v <= now) v += 86400e3;
+    return v;
+  }
+  m = t.match(/^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\s+(\d{1,2}):(\d{2})$/);
+  if (m) {
+    let y = m[3] ? Number(m[3]) : loc.getUTCFullYear();
+    if (y < 100) y += 2000;
+    let v = at(y, Number(m[2]) - 1, Number(m[1]), Number(m[4]), Number(m[5]));
+    if (v !== null && !m[3] && v <= now) v = at(y + 1, Number(m[2]) - 1, Number(m[1]), Number(m[4]), Number(m[5]));
+    return v;
+  }
+  return null;
+}
+
+async function getSched(env) {
+  try {
+    const raw = await env.STATE.get("sched");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return { seq: 0, items: [] };
+}
+const putSched = (env, d) => env.STATE.put("sched", JSON.stringify(d));
+
+async function addSchedule(env, chat, st, at, by) {
+  const pl = payload(st, false);
+  if (!pl) return render(env, chat, st, "Nothing has been added yet.");
+  const d = await getSched(env);
+  d.seq += 1;
+  const item = { id: d.seq, at, target: st.target || channel(env), tname: st.tname || "", by, uid: chat, pl, snap: snapOf(st), preview: previewOf(st), tries: 0 };
+  d.items.push(item);
+  d.items.sort((a, b) => a.at - b.at);
+  await putSched(env, d);
+  const f = freshState(st.target, st.home, st.tname);
+  f.ui = st.ui;
+  return render(env, chat, f, `⏰ Scheduled #${item.id} for ${fmtWhen(at)} (IST) → ${item.tname || prettyTarget(item.target)}`);
+}
+
+async function onSched(env, chat, st, parts, by) {
+  const [, v, a] = parts;
+  const back = [btn("⬅️ Back to builder", "h:back")];
+  if (v === "new") {
+    if (st.container || st.pending) return render(env, chat, st, "First finish the current step (✅ Add / ❌ Cancel).");
+    if (!payload(st, false)) return render(env, chat, st, "Nothing has been added yet.");
+    return screen(env, chat, st, `⏰ When should this go out?\nTarget: ${tlabel(st, env)}\nTimes are in Indian time (IST).`, [
+      [btn("In 1 hour", "sc:in:60"), btn("In 3 hours", "sc:in:180")],
+      [btn("Tomorrow 9:00", "sc:tm:9"), btn("Tomorrow 18:00", "sc:tm:18")],
+      [btn("⌨️ Type a time", "sc:type")],
+      back,
+    ]);
+  }
+  if (v === "in") return addSchedule(env, chat, st, Date.now() + Number(a) * 60e3, by);
+  if (v === "tm") return addSchedule(env, chat, st, parseWhen(`tomorrow ${a}:00`), by);
+  if (v === "type")
+    return apply(env, chat, st, (s) => {
+      s.pending = { type: "sched", step: "time", ready: false, data: {}, opts: {} };
+    }, "⌨️ Send the time (Indian time):\n• 18:30  (today, or tomorrow if passed)\n• tomorrow 9:00\n• 25/12 18:30\n• in 45m  or  in 2h");
+  const d = await getSched(env);
+  if (v === "list") {
+    const kb = d.items.map((x) => [btn(`#${x.id} • ${fmtWhen(x.at)} • ${(x.tname || prettyTarget(x.target)).slice(0, 14)} • ${x.preview}`.slice(0, 60), `sc:o:${x.id}`)]);
+    kb.push(back);
+    return screen(env, chat, st, d.items.length ? `📅 Scheduled posts (${d.items.length}) — Indian time` : "📅 Nothing is scheduled.", kb);
+  }
+  const it = d.items.find((x) => x.id === Number(a));
+  if (!it) return screen(env, chat, st, "That scheduled post no longer exists (maybe it was already sent).", [[btn("📅 Scheduled", "sc:list")], back]);
+  if (v === "o")
+    return screen(
+      env,
+      chat,
+      st,
+      `⏰ #${it.id}\nSends: ${fmtWhen(it.at)} (IST)\nTo: ${it.tname || prettyTarget(it.target)}${it.by ? `\nBy: ${it.by}` : ""}`,
+      [
+        [btn("🚀 Send now", `sc:now:${it.id}`), btn("✏️ Edit", `sc:e:${it.id}`)],
+        [btn("🕒 Change time", `sc:t:${it.id}`), btn("🗑 Cancel it", `sc:x:${it.id}`)],
+        [btn("⬅️ Back", "sc:list")],
+      ],
+      it.pl
+    );
+  if (v === "x") {
+    d.items = d.items.filter((x) => x.id !== it.id);
+    await putSched(env, d);
+    return onSched(env, chat, st, ["sc", "list"], by);
+  }
+  if (v === "now") {
+    d.items = d.items.filter((x) => x.id !== it.id);
+    await putSched(env, d);
+    const r = await sendScheduled(env, it);
+    if (!r.ok) {
+      d.items.push(it);
+      await putSched(env, d);
+    }
+    return screen(env, chat, st, r.ok ? `✅ #${it.id} sent.` : `❌ Could not send #${it.id}: ${r.description || "?"}`, [[btn("📅 Scheduled", "sc:list")], back]);
+  }
+  if (v === "e") {
+    // load it back into the builder and remove it from the schedule
+    d.items = d.items.filter((x) => x.id !== it.id);
+    await putSched(env, d);
+    await dropMedia(env);
+    const f = freshState(it.target, st.home, it.tname || null);
+    Object.assign(f, JSON.parse(JSON.stringify(it.snap)));
+    f.ui = st.ui;
+    return render(env, chat, f, `✏️ Scheduled post #${it.id} is back in the builder (removed from the schedule). Change it, then tap ⏰ Schedule again.`);
+  }
+  if (v === "t")
+    return apply(env, chat, st, (s) => {
+      s.pending = { type: "sched", step: "time", ready: false, data: { id: it.id }, opts: {} };
+    }, `🕒 New time for #${it.id} (Indian time):\n• 18:30 • tomorrow 9:00 • 25/12 18:30 • in 45m`);
+}
+
+async function schedInput(env, chat, st, text, by) {
+  const at = parseWhen(text);
+  if (!at) return render(env, chat, st, "I could not read that time. Try: 18:30 • tomorrow 9:00 • 25/12 18:30 • in 45m");
+  if (at <= Date.now() + 20e3) return render(env, chat, st, "That time is already past. Send a future time.");
+  const id = st.pending.data && st.pending.data.id;
+  if (id) {
+    const d = await getSched(env);
+    const it = d.items.find((x) => x.id === id);
+    if (it) {
+      it.at = at;
+      d.items.sort((x, y) => x.at - y.at);
+      await putSched(env, d);
+    }
+    st.pending = null;
+    return render(env, chat, st, it ? `🕒 #${id} moved to ${fmtWhen(at)} (IST).` : "That scheduled post no longer exists.");
+  }
+  st.pending = null;
+  return addSchedule(env, chat, st, at, by);
+}
+
+function sendScheduled(env, it) {
+  const tt = parseTarget(it.target);
+  return tg(env, "sendRichMessage", { chat_id: tt.chat_id, ...(tt.thread ? { message_thread_id: tt.thread } : {}), ...it.pl });
+}
+
+// called by the cron trigger every minute
+async function runSchedule(env) {
+  const d = await getSched(env);
+  const now = Date.now();
+  const due = d.items.filter((x) => x.at <= now);
+  if (!due.length) return;
+  d.items = d.items.filter((x) => x.at > now);
+  await putSched(env, d); // taken out first, so a slow send cannot be picked up twice
+  const retry = [];
+  for (const it of due) {
+    const r = await sendScheduled(env, it);
+    if (r.ok) {
+      try {
+        await recordSent(env, it.snap, r.result || {}, it.target, it.by || "");
+      } catch (e) {
+        console.log("history error", String(e));
+      }
+      continue;
+    }
+    it.tries = (it.tries || 0) + 1;
+    if (it.tries < 3) {
+      it.at = now + 2 * 60e3; // try again in 2 minutes
+      retry.push(it);
+    } else if (it.uid) {
+      await tg(env, "sendMessage", { chat_id: it.uid, text: `❌ Scheduled post #${it.id} (${it.tname || prettyTarget(it.target)}) could not be sent after 3 tries:\n${r.description || "?"}` });
+    }
+  }
+  if (retry.length) {
+    const d2 = await getSched(env);
+    d2.items.push(...retry);
+    d2.items.sort((a, b) => a.at - b.at);
+    await putSched(env, d2);
+  }
 }
 
 // ---------------------------------------------------------------- forward a message to a group/topic
@@ -1391,6 +1577,7 @@ async function onMessage(env, msg) {
     }
   }
 
+  if (p && p.type === "sched" && text && !text.startsWith("/")) return void (await schedInput(env, chat, st, text, who(msg.from)));
   if (p && p.type === "tadd" && text && !text.startsWith("/")) return void (await targetAddInput(env, chat, st, text));
 
   // photo
@@ -1492,6 +1679,7 @@ async function onCallback(env, cb) {
   if (k === "r") return void (await onButtons(env, chat, st, parts));
   if (k === "f") return void (await onFwd(env, chat, st, v));
   if (k === "tg") return void (await onTargets(env, chat, st, parts));
+  if (k === "sc") return void (await onSched(env, chat, st, parts, who(cb.from)));
   if (k === "b") return void (await onBlocks(env, chat, st, parts));
 
   if (k === "m") {
@@ -1793,6 +1981,9 @@ async function handle(env, update) {
 // ---------------------------------------------------------------- worker entry
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runSchedule(env).catch((e) => console.log("schedule error", String(e))));
+  },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const secret = (env.WEBHOOK_SECRET || "").trim(); // ignore stray spaces/newlines in the GitHub secret

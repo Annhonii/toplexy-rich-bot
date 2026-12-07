@@ -15,3 +15,6 @@ id = "59ea6ef98d1d44069c7dfbe961bea632"
 [placement]
 mode = "smart"
 
+# every minute: sends scheduled posts that are due
+[triggers]
+crons = ["* * * * *"]
