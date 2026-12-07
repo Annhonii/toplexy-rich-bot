@@ -657,9 +657,15 @@ async function onHistory(env, chat, st, parts) {
       chat,
       st,
       `Message #${it.id} in ${it.name}\nSent: ${fmtTime(it.ts)}${it.by ? ` by ${it.by}` : ""}${it.edited ? `\nEdited: ${fmtTime(it.edited)}${it.editedBy ? ` by ${it.editedBy}` : ""}` : ""}`,
-      [[btn("✏️ Edit this message", `h:e:${it.id}`)], [btn("⬅️ Back", `h:c:${it.key || it.chat_id}:0`)]],
+      [[btn("✏️ Edit this message", `h:e:${it.id}`)], [btn("📨 Forward to a group/topic", `h:f:${it.id}`)], [btn("⬅️ Back", `h:c:${it.key || it.chat_id}:0`)]],
       payload(tmp, false)
     );
+  }
+  if (v === "f") {
+    const it = h.items.find((x) => x.id === Number(a));
+    if (!it) return screen(env, chat, st, "That message is no longer in history.", [[btn("⬅️ Chats", "h:list")]]);
+    st.fwd = { chat_id: it.chat_id, message_id: it.message_id, copy: false };
+    return fwdScreen(env, chat, st);
   }
   if (v === "e") {
     const it = h.items.find((x) => x.id === Number(a));
@@ -709,6 +715,53 @@ const srcText = (sr) => {
   if (sr.type === "raw") return d.html;
   return d.text;
 };
+
+// ---------------------------------------------------------------- forward a message to a group/topic
+
+// st.fwd = { chat_id, message_id, copy } : the message that will be forwarded
+async function fwdScreen(env, chat, st, note) {
+  const f = st.fwd;
+  return screen(
+    env,
+    chat,
+    st,
+    note || "📨 Where should this message go?\nTap the button for your current target, or send a topic link / @channel / group id.\n(Tip: send /here inside a group topic to make it the target.)",
+    [
+      [btn(`🎯 Send to: ${prettyTarget(st.target || channel(env))}`.slice(0, 60), "f:go")],
+      [btn(`🔁 Mode: ${f.copy ? "Copy (no source)" : "Forward (with source)"}`, "f:m")],
+      [btn("❌ Cancel", "f:x")],
+    ]
+  );
+}
+
+async function doForward(env, chat, st, target) {
+  const f = st.fwd;
+  const tt = parseTarget(target);
+  const r = await tg(env, f.copy ? "copyMessage" : "forwardMessage", {
+    chat_id: tt.chat_id,
+    ...(tt.thread ? { message_thread_id: tt.thread } : {}),
+    from_chat_id: f.chat_id,
+    message_id: f.message_id,
+  });
+  if (r.ok) {
+    st.fwd = null;
+    return render(env, chat, st, `✅ ${f.copy ? "Copied" : "Forwarded"} to ${prettyTarget(target)}`);
+  }
+  return fwdScreen(env, chat, st, `❌ Could not ${f.copy ? "copy" : "forward"}: ${r.description || "?"}\n\nIs the bot a member of ${prettyTarget(target)} and allowed to post there? Try the other mode, or send another target.`);
+}
+
+async function onFwd(env, chat, st, v) {
+  if (!st.fwd) return render(env, chat, st, "Nothing to forward. Forward a message to me, or open it from 📜 History.");
+  if (v === "x") {
+    st.fwd = null;
+    return render(env, chat, st, "Cancelled.");
+  }
+  if (v === "m") {
+    st.fwd.copy = !st.fwd.copy;
+    return fwdScreen(env, chat, st);
+  }
+  if (v === "go") return doForward(env, chat, st, st.target || channel(env));
+}
 
 // ---------------------------------------------------------------- edit existing blocks
 
@@ -893,6 +946,16 @@ const prettyTarget = (t) => {
 };
 // topic ids only exist for real forum topics; replies in a normal group also carry a thread id
 const topicOf = (m) => (m && m.is_topic_message && m.message_thread_id ? m.message_thread_id : null);
+
+// text -> "@channel" | "-100123" | "<chat>#<topic>" or null
+function normTarget(text) {
+  let t = String(text || "").trim();
+  let m = t.match(/^https?:\/\/t\.me\/c\/(\d+)\/(\d+)(?:\/\d+)?/i); // private group topic link
+  if (m) t = `-100${m[1]}#${m[2]}`;
+  else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/(\d+)(?:\/\d+)?/i))) t = `@${m[1]}#${m[2]}`; // public group topic link
+  else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/?$/i))) t = "@" + m[1];
+  return /^(@[A-Za-z0-9_]{4,}|-?\d{5,})(#\d+)?$/.test(t) ? t : null;
+}
 
 const th = (st) => (st && st.home && st.home.thread ? { message_thread_id: st.home.thread } : {});
 
@@ -1083,13 +1146,8 @@ function consumeText(st, text) {
     }
     case "target":
       {
-        let t = text.trim();
-        let m = t.match(/^https?:\/\/t\.me\/c\/(\d+)\/(\d+)(?:\/\d+)?/i); // private group topic link
-        if (m) t = `-100${m[1]}#${m[2]}`;
-        else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/(\d+)(?:\/\d+)?/i))) t = `@${m[1]}#${m[2]}`; // public group topic link
-        else if ((m = t.match(/^https?:\/\/t\.me\/([A-Za-z0-9_]{4,})\/?$/i))) t = "@" + m[1];
-        if (!/^(@[A-Za-z0-9_]{4,}|-?\d{5,})(#\d+)?$/.test(t))
-          return "Send a channel username (@channel), or paste the link of a topic (https://t.me/c/…/…), or send /here inside the topic.";
+        const t = normTarget(text);
+        if (!t) return "Send a channel username (@channel), or paste the link of a topic (https://t.me/c/…/…), or send /here inside the topic.";
         st.target = t;
       }
       st.pending = null;
@@ -1203,6 +1261,19 @@ async function onMessage(env, msg) {
     return void (await render(env, chat, st, cmd === "/start" ? HELP : undefined));
   }
 
+  // forward a message to a group/topic: forward (or send) any message to me, or open one from History
+  if (isPrivate && !p) {
+    if (msg.forward_origin || msg.forward_date) {
+      st.fwd = { chat_id: chat, message_id: msg.message_id, copy: false };
+      return void (await fwdScreen(env, chat, st));
+    }
+    if (st.fwd && text) {
+      const t = normTarget(text);
+      if (t) return void (await doForward(env, chat, st, t));
+      return void (await fwdScreen(env, chat, st, "That is not a valid target. Send a topic link, @channel or a group id, or tap a button."));
+    }
+  }
+
   // photo
   if (msg.photo) {
     const fid = msg.photo[msg.photo.length - 1].file_id;
@@ -1297,9 +1368,11 @@ async function onCallback(env, cb) {
   st.home = cb.message.chat.type === "private" ? null : { chat, thread: topicOf(cb.message) };
   const parts = (cb.data || "").split(":");
   const [k, v, w] = parts;
+  if (k !== "f") st.fwd = null;
 
   if (k === "h") return void (await onHistory(env, chat, st, parts));
   if (k === "r") return void (await onButtons(env, chat, st, parts));
+  if (k === "f") return void (await onFwd(env, chat, st, v));
   if (k === "b") return void (await onBlocks(env, chat, st, parts));
 
   if (k === "m") {
